@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>译页 · PDF 文库</title>
+  <link rel="icon" href="/webui/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/webui/app.css">
+  <link rel="stylesheet" href="/webui/library.css">
+  <script type="module" src="/webui/app.js"></script>
+</head>
+<body>
+  <svg class="icon-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <defs>
+      <symbol id="i-library" viewBox="0 0 24 24"><path d="M3 4h4v16H3z M10 4h4v16h-4z M16 6l3-1 4 14-3 1z"/></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6"/><path d="M12 7v5l3.3 2"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h7m5 0h4M4 17h3m5 0h8"/><circle cx="13.5" cy="7" r="2.5"/><circle cx="9.5" cy="17" r="2.5"/></symbol>
+      <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5z M14 3v6h5M8 13h8m-8 3h6"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
+      <symbol id="i-sort" viewBox="0 0 24 24"><path d="M4 6h15M4 12h10M4 18h5"/></symbol>
+      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h15m-5-5 5 5-5 5"/></symbol>
+      <symbol id="i-back" viewBox="0 0 24 24"><path d="M20 12H5m5-5-5 5 5 5"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+      <symbol id="i-external" viewBox="0 0 24 24"><path d="M13 4h7v7m0-7L10 14m-1-9H4v15h15v-5"/></symbol>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M4 17v4h16v-4"/></symbol>
+      <symbol id="i-translate" viewBox="0 0 24 24"><path d="M2 6h13M8 3l1 3m3 0c-1 5-4 8-9 11m2-8c2 3 4 5 7 6m1 6 4.5-11 4.5 11m-7-4h5"/></symbol>
+      <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+    </defs>
+  </svg>
+  <div class="shell" id="shell">
+    <aside class="sidebar" aria-label="文库导航">
+      <a class="brand" href="#library" aria-label="译页，返回 PDF 文库"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>译页</span></a>
+      <nav class="nav-list" aria-label="文档筛选">
+        <button type="button" class="nav-item current" data-filter="all" aria-current="page"><svg><use href="#i-library"/></svg><span>我的文库</span></button>
+        <button type="button" class="nav-item" data-filter="active"><svg><use href="#i-clock"/></svg><span>翻译中</span></button>
+        <button type="button" class="nav-item" data-filter="completed"><svg><use href="#i-check"/></svg><span>已翻译</span></button>
+      </nav>
+      <nav class="nav-bottom" aria-label="工具">
+        <button type="button" class="nav-item" id="settings"><svg><use href="#i-settings"/></svg><span>接口设置</span></button>
+      </nav>
+    </aside>
+    <main id="library" class="library">
+      <header class="library-header"><h1>PDF 文库</h1>
+        <div class="library-buttons">
+          <button type="button" class="button" id="new-folder"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7V5h6l2 2h10v13H3z M12 10v6m-3-3h6"/></svg>新建文件夹</button>
+          <button type="button" class="button primary" id="upload"><svg><use href="#i-upload"/></svg>上传 PDF</button>
+        </div>
+      </header>
+      <input type="file" id="file-input" accept="application/pdf,.pdf" multiple hidden>
+      <section class="documents" id="drop-area" aria-label="文件管理">
+        <div class="documents-head">
+          <nav id="breadcrumbs" class="breadcrumbs" aria-label="文件夹路径"></nav>
+          <div class="list-controls">
+            <label class="search"><svg><use href="#i-search"/></svg><input type="search" id="search" aria-label="搜索文件和文件夹" placeholder="搜索文件和文件夹"></label>
+            <label class="sort" title="排序"><svg><use href="#i-sort"/></svg><select id="sort" aria-label="文件排序"><option value="recent">最近更新</option><option value="name">名称排序</option></select></label>
+          </div>
+        </div>
+        <div class="desktop-surface">
+          <div id="file-grid" class="file-grid" role="list" aria-label="文件和文件夹"></div>
+          <div class="list-state" id="list-state" role="status"><span class="empty-file"><svg><use href="#i-library"/></svg></span><strong id="state-title">正在载入文库…</strong><p id="state-detail"></p><button class="button small" id="retry-list" hidden>重新载入</button></div>
+        </div>
+        <footer class="library-footer"><span id="count">正在读取…</span><span>将文件拖到文件夹即可移动</span></footer>
+        <p id="upload-status" class="upload-status" role="status"></p>
+      </section>
+    </main>
+    <main id="reader" class="reader" hidden>
+      <header class="reader-header">
+        <a class="button icon-only" id="library-back" href="#library" aria-label="返回文库" title="返回文库"><svg><use href="#i-back"/></svg></a>
+        <div class="reader-identity"><h1 id="reader-title">文档阅读</h1><p id="reader-meta"></p></div>
+        <div class="reader-actions">
+          <button class="button" id="reader-settings" aria-label="接口设置" title="接口设置"><svg><use href="#i-settings"/></svg></button>
+          <button class="button primary" id="translate"><svg><use href="#i-translate"/></svg><span>翻译全文</span></button>
+        </div>
+      </header>
+      <div class="reader-status" id="reader-status" role="status" hidden><div><strong id="job-status"></strong><span id="job-detail"></span></div><progress id="job-progress" max="100"></progress></div>
+      <div class="reader-bar">
+        <div class="reader-tabs" role="group" aria-label="阅读方式">
+          <button class="tab active" data-mode="original" aria-pressed="true">原文</button>
+          <button class="tab" data-mode="mono" aria-pressed="false">译文</button>
+          <button class="tab" data-mode="split" aria-pressed="false">并排阅读</button>
+          <button class="tab" data-mode="dual" aria-pressed="false">双语 PDF</button>
+        </div>
+        <div class="preview-actions">
+          <label class="zoom dual-layout" id="dual-layout-control" hidden title="聚焦正文会收起页边留白和独立的页边标记。完整页面可查看全部边注。">
+            <span>版面</span><select id="dual-layout" aria-label="双语阅读版面"><option value="focus">聚焦正文</option><option value="full">完整页面</option></select>
+          </label>
+          <a class="button quiet" id="open-file" target="_blank" rel="noopener" title="在新标签页打开当前 PDF"><svg><use href="#i-external"/></svg><span>新窗口</span></a>
+          <a class="button quiet" id="download-file" download title="下载当前文件"><svg><use href="#i-download"/></svg><span>下载</span></a>
+        </div>
+      </div>
+      <div id="viewer" class="viewer" tabindex="0" role="region" aria-label="PDF 连续阅读区"></div>
+      <div class="page-tools" aria-label="阅读器翻页和缩放">
+        <div class="page-turn">
+          <button type="button" class="button small" id="prev-page" aria-label="上一页"><svg><use href="#i-back"/></svg></button>
+          <label>第 <input id="page-number" aria-label="跳转到页码" type="number" min="1" step="1" value="1"> / <span id="page-count">—</span> 页</label>
+          <button type="button" class="button small" id="next-page" aria-label="下一页"><svg><use href="#i-arrow"/></svg></button>
+        </div>
+        <label class="zoom">缩放 <select id="zoom" aria-label="页面缩放"><option value="1">适应宽度</option><option value=".75">75%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="2">200%</option></select></label>
+      </div>
+    </main>
+  </div>
+  <dialog id="modal"><div class="dialog-head"><h2 id="dialog-title"></h2><button class="button icon-only" type="button" id="close-modal" aria-label="关闭"><svg><use href="#i-close"/></svg></button></div><div id="dialog-body"></div></dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

@@ -1,0 +1,19 @@
+# Send only the web service and its distributed assets to the builder.
+**
+!LICENSE
+!NOTICE.md
+!server/
+server/**
+!server/requirements.txt
+!server/server.py
+!server/utils/
+server/utils/**
+!server/utils/*.py
+!server/webui/
+server/webui/**
+!server/webui/*.html
+!server/webui/*.css
+!server/webui/*.js
+!server/webui/*.svg
+!server/webui/pdfjs/
+!server/webui/pdfjs/**

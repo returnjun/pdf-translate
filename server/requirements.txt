@@ -1,0 +1,6 @@
+flask
+toml
+pypdf
+argparse
+PyMuPDF==1.28.2
+packaging

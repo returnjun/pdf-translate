@@ -1,0 +1,21 @@
+name: pdf2zh-library
+services:
+  web:
+    image: pdf2zh-library:local
+    build: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PDF2ZH_WEB_PORT:-8890}:8890"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - library:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8890/api/documents', timeout=4).close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+volumes:
+  library:

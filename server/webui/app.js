@@ -1,0 +1,470 @@
+import { PdfReader } from "./pdf-reader.js";
+import { createFileManager } from "./file-manager.js";
+
+const byId = id => document.getElementById(id);
+const ns = "http://www.w3.org/2000/svg";
+const labels = { original: "待翻译", queued: "排队中", running: "翻译中", completed: "已翻译", failed: "翻译失败" };
+const modeLabels = { original: "原文", mono: "译文", dual: "双语 PDF" };
+const languages = { en: "英语", "zh-CN": "简体中文", "zh-TW": "繁体中文", ja: "日语", ko: "韩语", de: "德语", fr: "法语", es: "西班牙语", ru: "俄语", it: "意大利语", pt: "葡萄牙语" };
+const active = doc => doc.status === "queued" || doc.status === "running";
+const docPath = id => "/api/documents/" + encodeURIComponent(id);
+const fileUrl = (id, kind) => docPath(id) + "/files/" + kind;
+const modelProtocols = {
+  openai_chat: {label: "OpenAI Chat Completions", path: "/chat/completions"},
+  openai_responses: {label: "OpenAI Responses", path: "/responses"},
+  anthropic_messages: {label: "Anthropic Messages", path: "/messages"},
+};
+const library = createFileManager({api, element, icon, control, input, dialog, formDialog, toast, active, labels, meta});
+const reader = { doc: null, mode: "original", layout: "", request: 0, error: "", page: 1, view: null };
+let toastTimer, pollTimer, pendingModelProbe, dialogVersion = 0;
+
+function element(tag, className, content) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (content !== undefined) node.textContent = content;
+  return node;
+}
+
+function icon(name) {
+  const svg = document.createElementNS(ns, "svg");
+  const use = document.createElementNS(ns, "use");
+  use.setAttribute("href", "#i-" + name);
+  svg.setAttribute("aria-hidden", "true");
+  svg.append(use);
+  return svg;
+}
+
+function scrollToTop() { window.scrollTo(0, 0); }
+
+function toast(message) {
+  clearTimeout(toastTimer);
+  byId("toast").textContent = message;
+  byId("toast").hidden = false;
+  toastTimer = setTimeout(() => { byId("toast").hidden = true; }, 4800);
+}
+
+async function api(path, method = "GET", payload) {
+  const options = { method, headers: { Accept: "application/json" }, cache: "no-store" };
+  if (payload instanceof FormData) options.body = payload;
+  else if (payload !== undefined) {
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(payload);
+  }
+  let response;
+  try { response = await fetch(path, options); }
+  catch { throw new Error("连接失败，请确认服务已启动后重试。"); }
+  let result;
+  try { result = await response.json(); }
+  catch { throw new Error("服务未返回有效数据（HTTP " + response.status + "）。"); }
+  if (!response.ok || result.error) {
+    const error = new Error(result.error || result.message || "请求失败（HTTP " + response.status + "）。");
+    error.status = response.status;
+    error.result = result;
+    throw error;
+  }
+  return result;
+}
+
+function humanSize(bytes) {
+  if (!Number.isFinite(Number(bytes)) || bytes == null) return "";
+  const value = Number(bytes);
+  if (value < 1024) return value + " B";
+  if (value < 1024 ** 2) return (value / 1024).toFixed(1) + " KB";
+  return (value / 1024 ** 2).toFixed(1) + " MB";
+}
+
+
+function meta(doc) {
+  return [doc.page_count > 0 ? doc.page_count + " 页" : "", humanSize(doc.size_bytes)].filter(Boolean).join(" · ");
+}
+
+
+function routeId() {
+  if (!location.hash.startsWith("#doc/")) return null;
+  try { return decodeURIComponent(location.hash.slice(5)) || null; } catch { return null; }
+}
+
+
+function totalPages() {
+  if (!reader.doc) return 1;
+  return reader.view?.pageCount || reader.doc.page_count || 1;
+}
+
+function updatePageControls() {
+  const total = totalPages();
+  byId("page-count").textContent = reader.doc ? total : "—";
+  const number = byId("page-number");
+  number.max = total;
+  if (document.activeElement !== number) number.value = reader.page;
+  number.disabled = !reader.doc;
+  byId("prev-page").disabled = !reader.doc || reader.page <= 1;
+  byId("next-page").disabled = !reader.doc || reader.page >= total;
+}
+
+function movePage(value) {
+  if (!reader.doc) return;
+  const number = Math.trunc(Number(value));
+  reader.page = Math.max(1, Math.min(Number.isFinite(number) && number > 0 ? number : reader.page, totalPages()));
+  byId("page-number").value = reader.page;
+  reader.view?.goTo(reader.page);
+}
+
+function renderReader() {
+  const doc = reader.doc;
+  if (!doc) return;
+  byId("reader-title").textContent = doc.name;
+  const status = labels[doc.status] || doc.status;
+  byId("reader-meta").textContent = [meta(doc), status].filter(Boolean).join(" · ");
+  const working = active(doc);
+  byId("translate").disabled = working;
+  byId("translate").querySelector("span").textContent = working ? status : doc.status === "completed" ? "重新翻译" : "翻译全文";
+  const banner = byId("reader-status");
+  banner.classList.toggle("failed", Boolean(reader.error) || doc.status === "failed");
+  banner.hidden = !working && doc.status !== "failed" && !reader.error;
+  byId("job-status").textContent = reader.error ? "状态刷新失败" : status;
+  byId("job-detail").textContent = reader.error || doc.error || doc.message || "";
+  const progress = byId("job-progress");
+  progress.hidden = !working || Boolean(reader.error);
+  if (Number(doc.progress) > 0) {
+    progress.value = Math.min(100, Number(doc.progress));
+    progress.setAttribute("aria-label", "翻译进度 " + progress.value + "%");
+    byId("job-status").textContent += " " + Math.round(progress.value) + "%";
+  } else {
+    progress.removeAttribute("value");
+    progress.setAttribute("aria-label", "等待翻译进度");
+  }
+  const available = { original: true, mono: doc.has_mono, split: doc.has_mono, dual: doc.has_dual };
+  if (!available[reader.mode]) reader.mode = "original";
+  reader.page = Math.min(reader.page, totalPages());
+  updatePageControls();
+  document.querySelectorAll("[data-mode]").forEach(button => {
+    const mode = button.dataset.mode;
+    button.disabled = !available[mode];
+    button.title = available[mode] ? "" : "翻译完成后可用";
+    button.classList.toggle("active", mode === reader.mode);
+    button.setAttribute("aria-pressed", String(mode === reader.mode));
+  });
+  const kind = reader.mode === "split" ? "mono" : reader.mode;
+  const fileLabel = kind === "dual" ? modeLabels.dual : modeLabels[kind] + " PDF";
+  const url = fileUrl(doc.id, kind);
+  byId("open-file").href = url;
+  byId("download-file").href = url + "?download=1";
+  byId("download-file").title = "下载" + fileLabel;
+  byId("open-file").title = "在新窗口打开" + fileLabel + "，可搜索和选择文档文本";
+  byId("open-file").setAttribute("aria-label", byId("open-file").title);
+  byId("download-file").setAttribute("aria-label", byId("download-file").title);
+  const zoom = Number(byId("zoom").value);
+  byId("dual-layout-control").hidden = kind !== "dual";
+  const focus = kind === "dual" && byId("dual-layout").value === "focus";
+  const signature = [doc.id, reader.mode, focus, doc.status === "completed" && reader.mode !== "original" ? doc.updated_at : ""].join("/");
+  if (signature !== reader.layout) {
+    const position = reader.view?.position() || {page: reader.page, fraction: 0};
+    reader.view?.destroy();
+    reader.layout = signature;
+    const sources = (reader.mode === "split" ? ["original", "mono"] : [kind]).map(type => ({
+      kind: type, label: modeLabels[type], url: fileUrl(doc.id, type),
+      layoutUrl: focus ? url + "/layout/" : null,
+    }));
+    reader.view = new PdfReader(byId("viewer"), sources, zoom, position, page => {
+      reader.page = page;
+      updatePageControls();
+    });
+    reader.view.open();
+  }
+  document.title = doc.name + " · 译页";
+}
+
+async function loadReader(id) {
+  const request = ++reader.request;
+  try {
+    const {document: doc} = await api(docPath(id));
+    if (routeId() !== id || reader.request !== request) return;
+    const finished = reader.doc && active(reader.doc) && doc.status === "completed";
+    reader.doc = doc;
+    byId("library-back").href = library.returnHref(doc);
+    reader.error = "";
+    renderReader();
+    if (finished) toast("翻译完成，可以查看译文和双语 PDF 了。");
+  } catch (error) {
+    if (routeId() !== id || reader.request !== request) return;
+    if (error.status === 404) { toast("文档已不存在。"); location.hash = "library"; }
+    else if (reader.doc) { reader.error = error.message; renderReader(); }
+    else {
+      byId("reader-title").textContent = "文档载入失败";
+      byId("reader-meta").textContent = error.message;
+      byId("translate").disabled = true;
+      const retry = element("button", "button", "重新载入文档");
+      retry.onclick = () => loadReader(id);
+      const state = element("div", "list-state");
+      state.append(retry);
+      byId("viewer").replaceChildren(state);
+    }
+  }
+}
+
+function switchRoute() {
+  const id = routeId();
+  reader.request++;
+  byId("library").hidden = Boolean(id);
+  byId("reader").hidden = !id;
+  byId("shell").classList.toggle("reading", Boolean(id));
+  if (byId("modal").open) byId("modal").close();
+  reader.doc = null;
+  reader.mode = "original";
+  reader.page = 1;
+  reader.view?.destroy();
+  reader.view = null;
+  updatePageControls();
+  reader.layout = "";
+  reader.error = "";
+  byId("viewer").replaceChildren();
+  scrollToTop();
+  if (id) {
+    byId("reader-title").textContent = "正在打开文档…";
+    byId("reader-meta").textContent = "";
+    byId("reader-status").hidden = true;
+    byId("translate").disabled = true;
+    document.querySelectorAll("[data-mode]").forEach(button => { button.disabled = true; });
+    byId("open-file").removeAttribute("href");
+    byId("download-file").removeAttribute("href");
+    loadReader(id);
+  } else {
+    document.title = "译页 · PDF 文库";
+    library.enter();
+  }
+}
+
+function dialog(title) {
+  dialogVersion++;
+  const modal = byId("modal");
+  byId("dialog-title").textContent = title;
+  modal.setAttribute("aria-labelledby", "dialog-title");
+  const body = byId("dialog-body");
+  body.replaceChildren();
+  if (!modal.open) modal.showModal();
+  return body;
+}
+
+function control(label, input) {
+  const field = element("label", "field");
+  field.append(element("span", "", label), input);
+  return field;
+}
+
+function input(type, value, placeholder) {
+  const node = element("input");
+  node.type = type;
+  node.value = value || "";
+  node.placeholder = placeholder || "";
+  return node;
+}
+
+function formDialog(title, submitLabel, render, onSubmit, danger) {
+  const body = dialog(title);
+  const version = dialogVersion;
+  const form = element("form");
+  render(form);
+  const error = element("p", "dialog-error");
+  error.setAttribute("role", "alert");
+  const actions = element("div", "dialog-actions");
+  const cancel = element("button", "button", "取消");
+  cancel.type = "button";
+  cancel.onclick = () => byId("modal").close();
+  const submit = element("button", "button " + (danger ? "danger" : "primary"), submitLabel);
+  submit.type = "submit";
+  actions.append(cancel, submit);
+  form.append(error, actions);
+  body.append(form);
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    error.textContent = "";
+    try {
+      const closeOnSuccess = await onSubmit();
+      if (closeOnSuccess !== false && dialogVersion === version && byId("modal").open) byId("modal").close();
+    } catch (failure) { error.textContent = failure.message; }
+    finally { submit.disabled = false; }
+  });
+  (form.querySelector("input, select") || cancel).focus();
+}
+
+
+async function showSettings() {
+  const body = dialog("接口设置");
+  const version = dialogVersion;
+  body.append(element("p", "muted", "正在读取接口设置…"));
+  try {
+    let {settings} = await api("/api/settings");
+    if (dialogVersion !== version || !byId("modal").open) return;
+    const protocol = element("select");
+    for (const [value, {label}] of Object.entries(modelProtocols)) protocol.add(new Option(label, value));
+    protocol.value = settings.protocol || "openai_chat";
+    const url = input("url", settings.base_url, "https://api.example.com/v1");
+    const urlHint = element("p", "muted protocol-hint");
+    urlHint.id = "protocol-endpoint-hint";
+    url.setAttribute("aria-describedby", urlHint.id);
+    const model = input("text", settings.model, "输入服务商的模型名称");
+    const key = input("password", "", settings.has_api_key ? "已保存，留空保留现有密钥" : "输入 API Key");
+    url.required = model.required = true;
+    key.autocomplete = "new-password";
+    key.spellcheck = url.spellcheck = model.spellcheck = false;
+    const test = element("button", "button small", "测试已保存配置");
+    test.type = "button";
+    const report = element("div", "verification-result");
+    report.setAttribute("role", "status");
+    report.setAttribute("aria-live", "polite");
+    const hint = element("p", "muted");
+    hint.id = "verify-hint";
+    test.setAttribute("aria-describedby", hint.id);
+    const fields = [protocol, url, model, key];
+    let testing = false, saving = false;
+    function updateTestState() {
+      const edited = protocol.value !== (settings.protocol || "openai_chat") || url.value.trim() !== settings.base_url ||
+        model.value.trim() !== settings.model || Boolean(key.value.trim());
+      const ready = settings.has_api_key && settings.base_url && settings.model;
+      test.disabled = testing || saving || edited || !ready;
+      fields.forEach(field => { field.disabled = testing || saving; });
+      urlHint.textContent = "填写基础地址（如 …/v1），或完整端点 …/v1" + modelProtocols[protocol.value].path + "。";
+      hint.textContent = edited ? "请先保存修改，再测试这组配置。" : !ready ? "请填写并保存模型、地址和密钥。" :
+        "向模型发送一条短消息，测量后端收到完整回复的耗时。";
+    }
+    function showResult(result) {
+      const reachable = result.accessible === true;
+      report.className = "verification-result " + (reachable ? "success" : "failed");
+      const state = element("div", "probe-state");
+      state.append(element("strong", "", reachable ? "可访问" : "不可访问"));
+      if (Number.isFinite(result.elapsed_ms)) state.append(element("span", "probe-time", "响应耗时 " + result.elapsed_ms + " ms"));
+      const details = [modelProtocols[result.protocol]?.label, result.model];
+      if (Number.isInteger(result.upstream_status)) details.push("HTTP " + result.upstream_status);
+      report.replaceChildren(state, element("div", "probe-details", details.filter(Boolean).join(" · ")));
+      if (!reachable) report.append(element("div", "probe-reason", result.message || result.error));
+    }
+    async function displayProbe(request) {
+      testing = true;
+      updateTestState();
+      const submit = test.form.querySelector("button[type=submit]");
+      submit.disabled = true;
+      report.className = "verification-result";
+      report.textContent = "正在等待模型回复…";
+      try {
+        const result = await request;
+        if (typeof result.accessible !== "boolean") throw new Error("服务未返回模型测试结果。");
+        showResult(result);
+      } catch (error) {
+        if (typeof error.result?.accessible === "boolean") showResult(error.result);
+        else {
+          report.textContent = "未取得测试结果。" + error.message;
+          report.classList.add("failed");
+        }
+      } finally {
+        if (pendingModelProbe === request) pendingModelProbe = null;
+        testing = false;
+        submit.disabled = false;
+        updateTestState();
+      }
+    }
+    test.onclick = () => {
+      updateTestState();
+      if (test.disabled) return;
+      pendingModelProbe ||= api("/api/settings/verify", "POST");
+      displayProbe(pendingModelProbe);
+    };
+    formDialog("接口设置", "保存设置", form => {
+      form.append(control("接口协议", protocol), control("API 地址", url), urlHint, control("模型名称", model), control("API Key", key));
+      const verification = element("div", "verification");
+      verification.append(test, hint, report);
+      form.append(verification);
+      form.addEventListener("input", () => { report.textContent = ""; updateTestState(); });
+      updateTestState();
+    }, async () => {
+      const payload = {protocol: protocol.value, base_url: url.value.trim(), model: model.value.trim()};
+      if (key.value.trim()) payload.api_key = key.value.trim();
+      saving = true;
+      updateTestState();
+      try {
+        const {settings: saved} = await api("/api/settings", "PUT", payload);
+        settings = saved;
+        protocol.value = saved.protocol || "openai_chat";
+        url.value = saved.base_url;
+        model.value = saved.model;
+        key.value = "";
+        key.placeholder = saved.has_api_key ? "已保存，留空保留现有密钥" : "输入 API Key";
+        report.className = "verification-result success";
+        report.textContent = "接口设置已保存。";
+      } finally {
+        saving = false;
+        updateTestState();
+      }
+      if (byId("modal").open && test.isConnected && !test.disabled) test.focus();
+      return false;
+    });
+    if (pendingModelProbe) displayProbe(pendingModelProbe);
+  } catch (error) {
+    if (dialogVersion === version && byId("modal").open) {
+      const retry = element("button", "button small", "重新载入");
+      retry.onclick = showSettings;
+      body.replaceChildren(element("p", "dialog-error", error.message), retry);
+    }
+  }
+}
+
+function languageSelect(selected) {
+  const select = element("select");
+  for (const [code, name] of Object.entries(languages)) select.add(new Option(name, code));
+  if (selected && !(selected in languages)) select.add(new Option(selected, selected));
+  select.value = selected;
+  return select;
+}
+
+function translateDoc() {
+  const doc = reader.doc;
+  if (!doc || active(doc)) return;
+  const source = languageSelect(doc.source_lang || "en");
+  const target = languageSelect(doc.target_lang || "zh-CN");
+  formDialog("翻译全文", "开始翻译", form => {
+    form.append(element("p", "muted", doc.name), control("原文语言", source), control("目标语言", target));
+  }, async () => {
+    if (source.value.toLowerCase() === target.value.toLowerCase()) throw new Error("请选择不同的原文语言和目标语言。");
+    const {document: updated} = await api(docPath(doc.id) + "/translate", "POST", {source_lang: source.value, target_lang: target.value});
+    if (routeId() === doc.id) {
+      reader.request++;
+      reader.doc = updated;
+      reader.error = "";
+      renderReader();
+    }
+    toast("已提交翻译任务。");
+  });
+}
+
+function poll() {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(async () => {
+    if (!document.hidden) {
+      const id = routeId();
+      if (id && reader.doc) await loadReader(id);
+      else if (!id) await library.load();
+    }
+    poll();
+  }, 3000);
+}
+
+byId("settings").onclick = byId("reader-settings").onclick = showSettings;
+byId("close-modal").onclick = () => byId("modal").close();
+byId("modal").addEventListener("close", () => { dialogVersion++; });
+byId("translate").onclick = translateDoc;
+byId("prev-page").onclick = () => movePage(reader.page - 1);
+byId("next-page").onclick = () => movePage(reader.page + 1);
+byId("page-number").onchange = event => movePage(event.target.value);
+byId("page-number").onkeydown = event => {
+  if (event.key === "Enter") { movePage(event.target.value); event.target.blur(); }
+};
+byId("zoom").onchange = event => reader.view?.setZoom(Number(event.target.value));
+byId("dual-layout").onchange = renderReader;
+document.querySelectorAll("[data-mode]").forEach(button => {
+  button.onclick = () => { reader.mode = button.dataset.mode; renderReader(); };
+});
+library.bind();
+window.addEventListener("hashchange", switchRoute);
+switchRoute();
+poll();

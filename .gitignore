@@ -1,0 +1,55 @@
+# Local library, uploaded papers, translations and engine caches
+/server/library-data/
+/server/config/
+/server/translated/
+/server/dev/
+/translated/
+/data/
+.cache/
+*.pdf
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.onnx
+
+# Local credentials and environment overrides
+.env
+.env.*
+!.env.example
+/compose.override.yml
+/compose.override.yaml
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Python environments and development tools
+/.web-runtime/
+.venv/
+venv/
+/server/*-venv*/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Build products and local output
+node_modules/
+.vitepress/cache/
+.vitepress/dist/
+build/
+dist/
+/release/
+*.egg-info/
+logs/
+*.log
