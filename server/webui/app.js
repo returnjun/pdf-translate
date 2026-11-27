@@ -171,7 +171,7 @@ function renderReader() {
     });
     reader.view.open();
   }
-  document.title = doc.name + " · 译页";
+  document.title = doc.name + " · pdf-translate";
 }
 
 async function loadReader(id) {
@@ -229,7 +229,7 @@ function switchRoute() {
     byId("download-file").removeAttribute("href");
     loadReader(id);
   } else {
-    document.title = "译页 · PDF 文库";
+    document.title = "pdf-translate · PDF 文库";
     library.enter();
   }
 }

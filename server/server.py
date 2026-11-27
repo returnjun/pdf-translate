@@ -8,7 +8,7 @@ from utils.web_library import register_library
 
 
 def main():
-    parser = argparse.ArgumentParser(description="译页 · 本地 PDF 翻译文库")
+    parser = argparse.ArgumentParser(description="pdf-translate · 本地 PDF 翻译文库")
     parser.add_argument("--host", default="127.0.0.1", help="服务监听地址")
     parser.add_argument("--port", type=int, default=8890, help="服务端口")
     parser.add_argument("--web", action="store_true", help=argparse.SUPPRESS)

@@ -1,7 +1,7 @@
-name: pdf2zh-library
+name: pdf-translate
 services:
   web:
-    image: pdf2zh-library:local
+    image: pdf-translate:local
     build: .
     init: true
     restart: unless-stopped

@@ -25,7 +25,7 @@ svg:not(.icon-defs) { width: 1.12rem; height: 1.12rem; fill: none; stroke: curre
 :focus-visible { outline: 3px solid #3b8065; outline-offset: 3px; }
 .shell { min-height: 100vh; display: grid; grid-template-columns: 212px minmax(0, 1fr); }
 .sidebar { background: #eff2e9; border-right: 1px solid var(--line); display: flex; flex-direction: column; position: sticky; top: 0; height: 100vh; padding: 37px 18px 24px; }
-.brand { display: flex; width: fit-content; align-items: center; gap: 12px; color: #143e2e; font: 700 1.95rem/1 var(--serif); padding: 0 12px; margin: 0 0 50px; letter-spacing: .04em; }
+.brand { display: flex; width: fit-content; align-items: center; gap: 7px; color: #143e2e; font: 700 1.21rem/1.1 var(--serif); padding: 0 4px; margin: 0 0 50px; white-space: nowrap; }
 .brand-mark { position: relative; display: inline-block; flex: none; width: 35px; height: 38px; }
 .brand-mark i { position: absolute; top: 3px; width: 8px; height: 30px; transform: skewY(-24deg); background: #1e513b; }
 .brand-mark i:nth-child(1) { left: 1px; }
@@ -137,6 +137,7 @@ dialog::backdrop { background: #1a2d235e; }
 @media (max-width: 960px) {
   .shell { grid-template-columns: 165px minmax(0, 1fr); }
   .sidebar { padding-inline: 10px; }
+  .brand { font-size: 1rem; padding-inline: 0; gap: 4px; }
   .library { padding-inline: 23px; }
   .list-controls { gap: 6px; }
 }

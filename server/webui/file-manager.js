@@ -112,7 +112,7 @@ export function createFileManager({api, element, icon, control, input, dialog, f
     card.ondragstart = event => {
       if (event.target.closest("button")) { event.preventDefault(); return; }
       dragged = item;
-      event.dataTransfer.setData("application/x-yiye-item", item.id);
+      event.dataTransfer.setData("application/x-pdf-translate-item", item.id);
       event.dataTransfer.effectAllowed = "move";
       card.classList.add("drag-source");
     };

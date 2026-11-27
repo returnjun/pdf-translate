@@ -1,25 +1,17 @@
-# 许可和来源
+# 版权与第三方许可
 
-本项目从 Zotero PDF2zh（`guaguastandup/zotero-pdf2zh`）演变而来。原版权标记为 “Copyright © 2024-present Zotero PDF2zh”。上游兼容模块原署名为 guaguastandup，macOS 自动化模块原署名为 LinHuanli。本次修改日期为 2026-11-26，发布内容为独立网页版 PDF 文库、翻译服务及阅读器。
+## 版权记录
 
-随附许可证全文见 [LICENSE](./LICENSE)。下文保留上游发布的使用声明。
+Copyright © 2024-present Zotero PDF2zh
 
-浏览器阅读器使用 [Mozilla PDF.js 6.5.438](https://github.com/mozilla/pdf.js/releases/tag/v6.5.438)。PDF.js 使用 Apache 2.0 许可证。发行文件及随附 CMap、字体和解码器的许可证位于 [server/webui/pdfjs](./server/webui/pdfjs/)。
+署名：guaguastandup、LinHuanli
 
-## 上游使用声明
+修改日期：2026-11-26
 
-本项目采用开源协议发布，所有开发者在使用本插件代码时必须遵循以下原则：
+项目许可证全文见 [GNU Affero General Public License v3.0](LICENSE)。
 
-1. **遵守开源协议**：使用本项目的代码必须遵循本项目所采用的AGPL开源协议（详见 [LICENSE](./LICENSE) 文件），包括但不限于保留版权声明、开源修改后的代码等。
+上述权利人对其代码的使用声明允许个人学习、研究及非商业用途。商业使用须取得授权。该声明禁止打包收费出售、以代安装或技术服务名义收取高额费用交付，以及作为付费产品的一部分销售。
 
-2. **禁止商业倒卖**：本插件为**免费开源项目**，严禁任何形式的商业倒卖行为，包括但不限于：
-   - 将本插件打包后以收费形式出售
-   - 以"代安装"、"技术服务"等名义收取高额费用后交付本插件
-   - 将本插件作为付费产品的一部分进行销售
+## 浏览器阅读器
 
-
-3. **合理使用**：欢迎个人学习、研究、非商业用途的使用。如需商业使用，请联系作者获取授权。
-
-4. **尊重开源精神**：我们鼓励开发者基于本项目进行改进和贡献，但请尊重原作者的劳动成果，遵守开源社区的基本准则。
-
-如发现违反上述原则的行为，作者保留追究法律责任的权利。
+Mozilla PDF.js 6.5.438 使用 [Apache License 2.0](server/webui/pdfjs/LICENSE)。随附资源的许可可在 [CMap](server/webui/pdfjs/cmaps/LICENSE)、[字体](server/webui/pdfjs/standard_fonts/)、[色彩配置](server/webui/pdfjs/iccs/LICENSE)和[解码器](server/webui/pdfjs/wasm/)目录中查阅。
