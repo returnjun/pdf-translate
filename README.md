@@ -1,6 +1,6 @@
 # pdf-translate
 
-pdf-translate 是一个在本机运行的科研 PDF 阅读和翻译工具。可以把论文拖进文库，按课题分文件夹，翻译时查看进度，完成后逐页对照原文和译文。原件和译本一起归档，随时可以重新打开或下载。
+pdf-translate 是一个独立维护的科研 PDF 阅读和翻译工具，可在本机运行。可以把论文拖进文库，按课题分文件夹，翻译时查看进度，完成后逐页对照原文和译文。原件和译本一起归档，随时可以重新打开或下载。
 
 ![pdf-translate 文库首页，展示按课题整理的文件夹和 PDF 文档](docs/screenshots/library.png)
 
@@ -56,7 +56,3 @@ python server/server.py
 ```
 
 Windows 也可以在装好依赖后运行 `run-web.cmd`。本机启动默认将文库保存在 `server/library-data/`。可用 `PDF2ZH_LIBRARY_DIR` 指定数据目录，用 `PDF2ZH_ENGINE` 指定翻译引擎所在的 Python 解释器。
-
-## 许可证
-
-[项目许可证（AGPL-3.0）](LICENSE) · [版权与第三方许可](NOTICE.md)
