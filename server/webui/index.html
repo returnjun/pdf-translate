@@ -8,6 +8,8 @@
   <link rel="icon" href="/webui/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/webui/app.css">
   <link rel="stylesheet" href="/webui/library.css">
+  <link rel="stylesheet" href="/webui/annotation-layer.css">
+  <link rel="stylesheet" href="/webui/annotations.css">
   <script type="module" src="/webui/app.js"></script>
 </head>
 <body>
@@ -71,6 +73,7 @@
         <a class="button icon-only" id="library-back" href="#library" aria-label="返回文库" title="返回文库"><svg><use href="#i-back"/></svg></a>
         <div class="reader-identity"><h1 id="reader-title">文档阅读</h1><p id="reader-meta"></p></div>
         <div class="reader-actions">
+          <button type="button" class="button" id="annotation-list" aria-label="标注" title="查看本文档的 AI 标注" disabled>标注</button>
           <button class="button" id="reader-settings" aria-label="接口设置" title="接口设置"><svg><use href="#i-settings"/></svg></button>
           <button class="button primary" id="translate"><svg><use href="#i-translate"/></svg><span>翻译全文</span></button>
         </div>
@@ -80,12 +83,11 @@
         <div class="reader-tabs" role="group" aria-label="阅读方式">
           <button class="tab active" data-mode="original" aria-pressed="true">原文</button>
           <button class="tab" data-mode="mono" aria-pressed="false">译文</button>
-          <button class="tab" data-mode="split" aria-pressed="false">并排阅读</button>
           <button class="tab" data-mode="dual" aria-pressed="false">双语 PDF</button>
         </div>
         <div class="preview-actions">
           <label class="zoom dual-layout" id="dual-layout-control" hidden title="聚焦正文会收起页边留白和独立的页边标记。完整页面可查看全部边注。">
-            <span>版面</span><select id="dual-layout" aria-label="双语阅读版面"><option value="focus">聚焦正文</option><option value="full">完整页面</option></select>
+            <span>版面</span><select id="dual-layout" aria-label="双语 PDF 版面"><option value="focus">聚焦正文</option><option value="full">完整页面</option></select>
           </label>
           <a class="button quiet" id="open-file" target="_blank" rel="noopener" title="在新标签页打开当前 PDF"><svg><use href="#i-external"/></svg><span>新窗口</span></a>
           <a class="button quiet" id="download-file" download title="下载当前文件"><svg><use href="#i-download"/></svg><span>下载</span></a>
@@ -98,7 +100,12 @@
           <label>第 <input id="page-number" aria-label="跳转到页码" type="number" min="1" step="1" value="1"> / <span id="page-count">—</span> 页</label>
           <button type="button" class="button small" id="next-page" aria-label="下一页"><svg><use href="#i-arrow"/></svg></button>
         </div>
-        <label class="zoom">缩放 <select id="zoom" aria-label="页面缩放"><option value="1">适应宽度</option><option value=".75">75%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="2">200%</option></select></label>
+        <div class="zoom zoom-controls" role="group" aria-label="页面缩放">
+          <button type="button" class="button small zoom-step" id="zoom-out"><span aria-hidden="true">−</span>缩小</button>
+          <label class="zoom-value"><input id="zoom" type="number" min="25" max="800" step="any" inputmode="decimal" value="100" aria-label="缩放百分比"><span aria-hidden="true">%</span></label>
+          <button type="button" class="button small zoom-step" id="zoom-in"><span aria-hidden="true">+</span>放大</button>
+          <button type="button" class="button small" id="zoom-fit">适应宽度</button>
+        </div>
       </div>
     </main>
   </div>

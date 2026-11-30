@@ -17,11 +17,13 @@ from tempfile import TemporaryDirectory
 import pymupdf
 from flask import Flask
 from werkzeug.serving import make_server
+sys.path.insert(0, 'tests')
+from postgres_test import isolated_postgres
 from utils.web_library import register_library
-with TemporaryDirectory() as root, pymupdf.open() as pdf:
+with TemporaryDirectory() as root, isolated_postgres() as dsn, pymupdf.open() as pdf:
     pdf.new_page().insert_text((72, 90), "Literature search methods", fontsize=20)
     app = Flask(__name__)
-    library = register_library(app, root)
+    library = register_library(app, root, dsn=dsn)
     server = make_server('127.0.0.1', 0, app, threaded=True)
     thread = threading.Thread(target=server.serve_forever)
     thread.start()

@@ -15,3 +15,5 @@ Copyright © 2024-present Zotero PDF2zh
 ## 浏览器阅读器
 
 Mozilla PDF.js 6.5.438 使用 [Apache License 2.0](server/webui/pdfjs/LICENSE)。随附资源的许可可在 [CMap](server/webui/pdfjs/cmaps/LICENSE)、[字体](server/webui/pdfjs/standard_fonts/)、[色彩配置](server/webui/pdfjs/iccs/LICENSE)和[解码器](server/webui/pdfjs/wasm/)目录中查阅。
+
+问答卡使用 Marked 17.0.5 解析 Markdown。许可和版权信息见 [Marked 许可证](server/webui/vendor/marked/LICENSE.md)。

@@ -1,16 +1,49 @@
 name: pdf-translate
 services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: pdf_translate
+      POSTGRES_INITDB_ARGS: "--auth-local=peer --auth-host=scram-sha-256"
+    # Docker's image requires an initial password. The two services communicate
+    # over a private Unix socket; the administrator authenticates by OS identity.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - 'export POSTGRES_PASSWORD="$$(head -c 32 /dev/urandom | base64)"; exec docker-entrypoint.sh "$$@"'
+      - postgres-entrypoint
+    command: ["postgres", "-c", "listen_addresses=", "-c", "hba_file=/etc/pdf-translate/pg_hba.conf"]
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - pg_socket:/var/run/postgresql
+      - ./deploy/postgres/pg_hba.conf:/etc/pdf-translate/pg_hba.conf:ro
+      - ./deploy/postgres/10-library.sql:/docker-entrypoint-initdb.d/10-library.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "test \"$$(cat /proc/1/comm)\" = postgres && psql -Xw -U pdf_translate -d pdf_translate -tAc 'SELECT 1'"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 10s
   web:
     image: pdf-translate:local
     build: .
     init: true
     restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: /var/run/postgresql
+      PGDATABASE: pdf_translate
+      PGUSER: pdf_translate
     ports:
       - "127.0.0.1:${PDF2ZH_WEB_PORT:-8890}:8890"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - library:/data
+      - pg_socket:/var/run/postgresql:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8890/api/documents', timeout=4).close()"]
       interval: 30s
@@ -19,3 +52,5 @@ services:
       retries: 3
 volumes:
   library:
+  postgres_data:
+  pg_socket:

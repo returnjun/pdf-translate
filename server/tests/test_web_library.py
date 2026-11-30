@@ -1,8 +1,11 @@
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
 
 import pymupdf
 import requests
@@ -10,6 +13,7 @@ from flask import Flask, request
 from werkzeug.datastructures import Headers
 from werkzeug.serving import make_server
 
+from postgres_test import isolated_postgres
 from utils.web_library import Library, register_library
 from utils.web_provider import (ANTHROPIC_MESSAGES, OPENAI_CHAT, OPENAI_RESPONSES,
                                 ProviderError, engine_settings, response_text)
@@ -23,10 +27,11 @@ class WebLibraryTests(unittest.TestCase):
             cls.pdf = document.tobytes()
 
     def setUp(self):
+        self.dsn = self.enterContext(isolated_postgres())
         self.storage = tempfile.TemporaryDirectory()
         self.addCleanup(self.storage.cleanup)
         self.app = app = Flask(__name__)
-        self.library = register_library(app, self.storage.name)
+        self.library = register_library(app, self.storage.name, dsn=self.dsn)
         self.addCleanup(self.library.close)
         server = make_server("127.0.0.1", 0, app, threaded=True)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -82,14 +87,14 @@ class WebLibraryTests(unittest.TestCase):
         self.assertEqual(renamed.status_code, 200)
         search = self.http.get(self.url + "/api/documents", params={"q": "100%_a"}, timeout=10)
         self.assertEqual([r["id"] for r in search.json()["documents"]], [first["id"]])
-        reopened = Library(self.storage.name)
+        reopened = Library(self.storage.name, dsn=self.dsn)
         self.assertEqual(reopened.get(first["id"])["name"], "文献 100%_A.pdf")
         self.assertEqual(self.http.delete(doc, timeout=10).status_code, 200)
         self.assertEqual(self.http.get(doc, timeout=10).status_code, 404)
         self.assertFalse((reopened.files / first["id"]).exists())
         self.assertTrue((reopened.files / second["id"] / "original.pdf").is_file())
         with reopened.connect() as db:
-            self.assertEqual([r[0] for r in db.execute("SELECT id FROM documents")], [second["id"]])
+            self.assertEqual([r['id'] for r in db.execute("SELECT id FROM documents")], [second["id"]])
 
     def test_invalid_upload_foreign_origin_and_settings(self):
         response = self.http.post(self.url + "/api/documents",
@@ -150,7 +155,7 @@ class WebLibraryTests(unittest.TestCase):
         self.assertEqual(changed.json()["folder"], {"id": dest, "name": "归档", "parent_id": None})
         self.assertEqual(self.http.delete(folders + "/" + parent, timeout=5).status_code, 200)
         self.assertEqual(self.http.delete(folders + "/" + dest, timeout=5).status_code, 409)
-        reopened = Library(self.storage.name)
+        reopened = Library(self.storage.name, dsn=self.dsn)
         self.assertEqual(reopened.get(document["id"])["folder_id"], dest)
         self.assertEqual(reopened.list("综述")[0]["id"], document["id"])
         self.assertEqual(self.http.patch(url, json={"folder_id": None}, timeout=5).status_code, 200)
@@ -160,19 +165,27 @@ class WebLibraryTests(unittest.TestCase):
     def test_existing_library_migrates_to_root_and_reopens(self):
         doc = self.upload()
         self.library.close()
-        with self.library.connect() as db:
-            # Restore the schema used by releases preceding folders, retaining the
-            # PDF bytes, document metadata, queue and settings of this real library.
-            db.execute("DROP INDEX document_folder")
-            db.execute("ALTER TABLE documents DROP COLUMN folder_id")
-            db.execute("DROP TABLE folders")
+        # Read an actual pre-folders, pre-protocol SQLite file with an existing PDF.
+        with closing(sqlite3.connect(Path(self.storage.name) / "library.sqlite3")) as source, source:
+            source.executescript("""
+                CREATE TABLE settings (singleton INTEGER PRIMARY KEY,base_url TEXT,model TEXT,api_key TEXT);
+                INSERT INTO settings VALUES(1,'http://localhost:8899/v1','legacy-model','');
+                CREATE TABLE documents(id TEXT PRIMARY KEY,name TEXT,size_bytes INTEGER,page_count INTEGER,
+                    created_at TEXT,updated_at TEXT,status TEXT,progress INTEGER,message TEXT,error TEXT,
+                    source_lang TEXT,target_lang TEXT,result_dir TEXT,result_source_lang TEXT,
+                    result_target_lang TEXT,deleted INTEGER);
+            """)
+            source.execute("""INSERT INTO documents VALUES(:id,:name,:size_bytes,:page_count,:created_at,:updated_at,
+                :status,:progress,:message,:error,:source_lang,:target_lang,NULL,NULL,NULL,0)""", doc)
+        dsn = self.enterContext(isolated_postgres())
         for _ in range(2):
-            upgraded = Library(self.storage.name)
+            upgraded = Library(self.storage.name, dsn=dsn)
             self.assertIsNone(upgraded.get(doc["id"])["folder_id"])
+            self.assertEqual(upgraded.settings()["protocol"], OPENAI_CHAT)
+            self.assertEqual(upgraded.settings()["model"], "legacy-model")
             self.assertEqual(upgraded.file(doc["id"], "original")[0].read_bytes(), self.pdf)
             with upgraded.connect() as db:
-                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
-                self.assertEqual([col["name"] for col in db.execute("PRAGMA table_info(documents)")].count("folder_id"), 1)
+                self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()["count"], 1)
 
     def test_concurrent_folder_moves_cannot_form_a_cycle(self):
         left = self.library.save_folder(None, {"name": "A"})["id"]
@@ -194,9 +207,9 @@ class WebLibraryTests(unittest.TestCase):
         doc = self.upload()
         self.library.close()
         with self.library.connect() as db:
-            db.execute("UPDATE documents SET status='running',progress=37 WHERE id=?", (doc["id"],))
+            db.execute("UPDATE documents SET status='running',progress=37 WHERE id=%s", (doc["id"],))
         # A new process must recover the durable state left by a stopped worker.
-        recovered = Library(self.storage.name)
+        recovered = Library(self.storage.name, dsn=self.dsn)
         self.addCleanup(recovered.close)
         recovered.start()
         deadline = time.monotonic() + 5
@@ -226,7 +239,7 @@ class WebLibraryTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(response.json()["settings"]["base_url"], base)
                 with self.library.connect() as db:
-                    self.assertEqual(db.execute("SELECT base_url FROM settings").fetchone()[0], base)
+                    self.assertEqual(db.execute("SELECT base_url FROM settings").fetchone()['base_url'], base)
                 # The real local Flask service has no model route; observe its actual 404.
                 response = self.http.post(api + "/verify", timeout=10)
                 self.assertEqual(response.status_code, 502)
@@ -239,7 +252,7 @@ class WebLibraryTests(unittest.TestCase):
             self.assertEqual(body["messages"][0]["role"], "user")
 
         with self.library.connect() as db:
-            db.execute("UPDATE settings SET base_url=?", (endpoint + "/",))
+            db.execute("UPDATE settings SET base_url=%s", (endpoint + "/",))
         self.assertEqual(self.http.get(api, timeout=10).json()["settings"]["base_url"], base)
         saved = self.library.settings(private=True)
         self.assertEqual(engine_settings(saved)["base_url"], engine_settings({"base_url": base})["base_url"])
@@ -273,13 +286,11 @@ class WebLibraryTests(unittest.TestCase):
             with self.assertRaises(ProviderError):
                 response_text(OPENAI_CHAT, data)
 
-    def test_protocol_migration_and_legacy_update(self):
+    def test_legacy_settings_update_preserves_protocol(self):
         saved = {"base_url": self.url + "/v1", "model": "private-test", "api_key": "local-test-key"}
         self.library.save_settings(saved)
-        with self.library.connect() as db:
-            db.execute("ALTER TABLE settings DROP COLUMN protocol")
         for _ in range(2):
-            upgraded = Library(self.storage.name)
+            upgraded = Library(self.storage.name, dsn=self.dsn)
             self.assertEqual(upgraded.settings(private=True), {**saved, "protocol": OPENAI_CHAT})
         api = self.url + "/api/settings"
         prior = {**saved, "protocol": ANTHROPIC_MESSAGES}

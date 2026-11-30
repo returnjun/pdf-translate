@@ -1,4 +1,4 @@
-"""Local, persistent PDF library. SQLite indexes immutable per-document files."""
+"""Local, persistent PDF library. PostgreSQL indexes immutable per-document files."""
 
 import ipaddress
 import math
@@ -6,19 +6,20 @@ import os
 import re
 import shutil
 import socket
-import sqlite3
 import tempfile
 import threading
 import uuid
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from flask import Blueprint, Response, jsonify, request, send_file, send_from_directory
+from psycopg.errors import UniqueViolation
 from pypdf import PdfReader
 from werkzeug.exceptions import HTTPException
 
+from . import web_database
+from .migrate_library import migrate_legacy
 from .web_provider import ProviderError, engine_settings, gateway_base_url, verify_gateway
 
 
@@ -91,68 +92,26 @@ def pages(path):
 
 
 class Library:
-    def __init__(self, root):
+    def __init__(self, root, dsn=None):
         self.root = Path(root).resolve()
         self.files = self.root / "files"
         self.files.mkdir(parents=True, exist_ok=True)
-        self.db = self.root / "library.sqlite3"
+        self.dsn = dsn
         self.wakeup = threading.Event()
         self.stopped = threading.Event()
         self.worker_lock = threading.Lock()
         self.worker = None
         with self.connect() as db:
-            # Switching journal mode can return SQLITE_BUSY immediately when
-            # several processes open a new database. The writer transaction
-            # below serializes migrations in either supported journal mode.
-            try:
-                db.execute("PRAGMA journal_mode=WAL")
-            except sqlite3.OperationalError as exc:
-                if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
-                    raise
-            db.executescript("""
-                BEGIN IMMEDIATE;
-                CREATE TABLE IF NOT EXISTS settings (
-                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                    base_url TEXT NOT NULL, model TEXT NOT NULL, api_key TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS folders (
-                    id TEXT PRIMARY KEY, name TEXT NOT NULL,
-                    parent_id TEXT REFERENCES folders(id) ON DELETE RESTRICT
-                );
-                CREATE UNIQUE INDEX IF NOT EXISTS folder_siblings
-                    ON folders(coalesce(parent_id,''), name COLLATE NOCASE);
-                CREATE INDEX IF NOT EXISTS folder_parent ON folders(parent_id);
-                CREATE TABLE IF NOT EXISTS documents (
-                    id TEXT PRIMARY KEY, name TEXT NOT NULL, size_bytes INTEGER NOT NULL,
-                    page_count INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'original', progress INTEGER NOT NULL DEFAULT 0,
-                    message TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
-                    source_lang TEXT NOT NULL DEFAULT 'en', target_lang TEXT NOT NULL DEFAULT 'zh-CN',
-                    result_dir TEXT, result_source_lang TEXT, result_target_lang TEXT,
-                    deleted INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE INDEX IF NOT EXISTS document_queue ON documents(deleted,status,updated_at);
-            """)
-            # NULL is the library root. Existing PDFs and translation results keep
-            # their stable IDs and paths on disk through this metadata migration.
-            if not any(col["name"] == "folder_id" for col in db.execute("PRAGMA table_info(documents)")):
-                db.execute("ALTER TABLE documents ADD COLUMN folder_id TEXT REFERENCES folders(id) ON DELETE RESTRICT")
-            db.execute("CREATE INDEX IF NOT EXISTS document_folder ON documents(folder_id,deleted)")
-            if not any(col["name"] == "protocol" for col in db.execute("PRAGMA table_info(settings)")):
-                db.execute("ALTER TABLE settings ADD COLUMN protocol TEXT NOT NULL DEFAULT 'openai_chat'")
-            db.execute("INSERT OR IGNORE INTO settings(singleton,base_url,model,api_key) VALUES(1,?,?,?)",
+            web_database.initialize(db)
+            migrate_legacy(db, self.root)
+            db.execute("""INSERT INTO settings(singleton,base_url,model,api_key) VALUES(1,%s,%s,%s)
+                ON CONFLICT (singleton) DO NOTHING""",
                        (DEFAULT_URL, DEFAULT_MODEL, os.environ.get("PDF2ZH_WEB_API_KEY", "")))
+            from .web_annotations import prune_drafts
+            prune_drafts(db)
 
-    @contextmanager
     def connect(self):
-        db = sqlite3.connect(self.db, timeout=15)
-        db.row_factory = sqlite3.Row
-        try:
-            db.execute("PRAGMA foreign_keys=ON")
-            with db:
-                yield db
-        finally:
-            db.close()
+        return web_database.connect(self.dsn)
 
     def settings(self, private=False):
         with self.connect() as db:
@@ -176,26 +135,31 @@ class Library:
             raise LibraryError("密钥格式无效。")
         key = (key or "").strip()
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            old = db.execute("SELECT base_url,api_key,protocol FROM settings").fetchone()
+            old = db.execute("SELECT base_url,api_key,protocol FROM settings FOR UPDATE").fetchone()
             protocol = data.get("protocol", old["protocol"])
             url = gateway_base_url(data.get("base_url"), protocol)
             if old["api_key"] and not key and urlsplit(old["base_url"])[:2] != urlsplit(url)[:2]:
                 raise LibraryError("更换网关服务器时，请重新输入该服务器的密钥。")
-            db.execute("UPDATE settings SET base_url=?,model=?,api_key=?,protocol=?",
+            db.execute("UPDATE settings SET base_url=%s,model=%s,api_key=%s,protocol=%s",
                        (url, model, key or old["api_key"], protocol))
         return self.settings()
 
     @staticmethod
-    def public(row):
-        data = dict(row)
-        available = bool(data.pop("result_dir"))
-        data.pop("deleted")
-        return dict(data, has_mono=available, has_dual=available)
+    def annotation_version(row, kind):
+        return "original" if kind == "original" else row["result_dir"]
 
     @staticmethod
-    def row(db, doc_id):
-        record = db.execute("SELECT * FROM documents WHERE id=? AND deleted=0", (doc_id,)).fetchone()
+    def public(row):
+        data = dict(row)
+        revision = data.pop("result_dir")
+        available = bool(revision)
+        data.pop("deleted")
+        return dict(data, has_mono=available, has_dual=available, mono_revision=revision)
+
+    @staticmethod
+    def row(db, doc_id, *, lock=None):
+        clause = {None: "", "share": " FOR SHARE", "update": " FOR UPDATE"}[lock]
+        record = db.execute("SELECT * FROM documents WHERE id=%s AND deleted=0" + clause, (doc_id,)).fetchone()
         if record is None:
             raise LibraryError("文档不存在或已删除。", 404)
         return record
@@ -207,27 +171,29 @@ class Library:
     def list(self, query):
         with self.connect() as db:
             rows = db.execute("""SELECT * FROM documents WHERE deleted=0
-                AND instr(lower(name),lower(?)) > 0 ORDER BY created_at DESC,id""", (query,))
+                AND strpos(lower(name COLLATE "C"),lower(%s COLLATE "C")) > 0 ORDER BY created_at DESC,id""", (query,))
             return [self.public(row) for row in rows]
 
     @staticmethod
-    def folder_row(db, folder_id):
+    def folder_row(db, folder_id, *, lock=None):
         if not isinstance(folder_id, str):
             raise LibraryError("文件夹标识无效。")
-        row = db.execute("SELECT id,name,parent_id FROM folders WHERE id=?", (folder_id,)).fetchone()
+        clause = {None: "", "key_share": " FOR KEY SHARE", "update": " FOR UPDATE"}[lock]
+        row = db.execute("SELECT id,name,parent_id FROM folders WHERE id=%s" + clause, (folder_id,)).fetchone()
         if row is None:
             raise LibraryError("文件夹不存在或已删除。", 404)
         return row
 
     def folders(self):
         with self.connect() as db:
-            return [dict(row) for row in db.execute("SELECT id,name,parent_id FROM folders ORDER BY name COLLATE NOCASE,id")]
+            return [dict(row) for row in db.execute('SELECT id,name,parent_id FROM folders ORDER BY lower(name COLLATE "C"),id')]
 
     def save_folder(self, folder_id, data):
         if not {"name", "parent_id"}.intersection(data):
             raise LibraryError("请提供文件夹名称或目标位置。")
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            # Concurrent ancestor checks must observe a single sequence of tree moves.
+            db.execute("LOCK TABLE folders IN SHARE ROW EXCLUSIVE MODE")
             current = self.folder_row(db, folder_id) if folder_id is not None else {"name": None, "parent_id": None}
             name = clean_name(data.get("name", current["name"]), "文件夹")
             if name in (".", ".."):
@@ -237,33 +203,33 @@ class Library:
                 self.folder_row(db, parent)
                 if folder_id is not None and db.execute("""
                     WITH RECURSIVE ancestors(id,parent_id) AS (
-                        SELECT id,parent_id FROM folders WHERE id=?
+                        SELECT id,parent_id FROM folders WHERE id=%s
                         UNION
                         SELECT f.id,f.parent_id FROM folders f JOIN ancestors a ON a.parent_id=f.id
-                    ) SELECT 1 FROM ancestors WHERE id=?
+                    ) SELECT 1 FROM ancestors WHERE id=%s
                 """, (parent, folder_id)).fetchone():
                     raise LibraryError("不能将文件夹移入自身或其子文件夹。", 409)
             try:
                 if folder_id is None:
                     folder_id = uuid.uuid4().hex
-                    db.execute("INSERT INTO folders(id,name,parent_id) VALUES(?,?,?)", (folder_id, name, parent))
+                    db.execute("INSERT INTO folders(id,name,parent_id) VALUES(%s,%s,%s)", (folder_id, name, parent))
                 else:
-                    db.execute("UPDATE folders SET name=?,parent_id=? WHERE id=?", (name, parent, folder_id))
-            except sqlite3.IntegrityError as exc:
-                if exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                    db.execute("UPDATE folders SET name=%s,parent_id=%s WHERE id=%s", (name, parent, folder_id))
+            except UniqueViolation as exc:
+                if exc.diag.constraint_name == "folder_siblings":
                     raise LibraryError("目标位置已存在同名文件夹。", 409) from exc
                 raise
             return dict(self.folder_row(db, folder_id))
 
     def delete_folder(self, folder_id):
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            self.folder_row(db, folder_id)
-            if db.execute("""SELECT 1 FROM folders WHERE parent_id=?
-                    UNION ALL SELECT 1 FROM documents WHERE folder_id=? AND deleted=0 LIMIT 1""",
+            db.execute("LOCK TABLE folders IN SHARE ROW EXCLUSIVE MODE")
+            self.folder_row(db, folder_id, lock="update")
+            if db.execute("""SELECT 1 FROM folders WHERE parent_id=%s
+                    UNION ALL SELECT 1 FROM documents WHERE folder_id=%s AND deleted=0 LIMIT 1""",
                           (folder_id, folder_id)).fetchone():
                 raise LibraryError("文件夹中还有文档或子文件夹，请先移出或删除其中的内容。", 409)
-            db.execute("DELETE FROM folders WHERE id=?", (folder_id,))
+            db.execute("DELETE FROM folders WHERE id=%s", (folder_id,))
 
     def upload(self, file, folder_id=None):
         name = clean_name((file.filename or "").replace("\\", "/").rsplit("/", 1)[-1])
@@ -279,11 +245,10 @@ class Library:
             count = pages(path)
             timestamp = now()
             with self.connect() as db:
-                db.execute("BEGIN IMMEDIATE")
                 if folder_id is not None:
-                    self.folder_row(db, folder_id)
+                    self.folder_row(db, folder_id, lock="key_share")
                 db.execute("""INSERT INTO documents(id,name,size_bytes,page_count,created_at,updated_at,folder_id)
-                    VALUES(?,?,?,?,?,?,?)""", (doc_id, name, size, count, timestamp, timestamp, folder_id))
+                    VALUES(%s,%s,%s,%s,%s,%s,%s)""", (doc_id, name, size, count, timestamp, timestamp, folder_id))
                 document = self.public(self.row(db, doc_id))
         except Exception:
             shutil.rmtree(directory, ignore_errors=True)
@@ -294,27 +259,25 @@ class Library:
         if not {"name", "folder_id"}.intersection(data):
             raise LibraryError("请提供文档名称或目标文件夹。")
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = self.row(db, doc_id)
+            row = self.row(db, doc_id, lock="update")
             name = clean_name(data["name"]) if "name" in data else row["name"]
             folder = data.get("folder_id", row["folder_id"])
             if folder is not None:
-                self.folder_row(db, folder)
-            db.execute("UPDATE documents SET name=?,folder_id=?,updated_at=? WHERE id=?",
+                self.folder_row(db, folder, lock="key_share")
+            db.execute("UPDATE documents SET name=%s,folder_id=%s,updated_at=%s WHERE id=%s",
                        (name, folder, now(), doc_id))
             return self.public(self.row(db, doc_id))
 
     def delete(self, doc_id):
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            if self.row(db, doc_id)["status"] == "running":
+            if self.row(db, doc_id, lock="update")["status"] == "running":
                 raise LibraryError("文档正在翻译，请等待任务结束后删除。", 409)
-            db.execute("UPDATE documents SET deleted=1,folder_id=NULL WHERE id=?", (doc_id,))
+            db.execute("UPDATE documents SET deleted=1,folder_id=NULL WHERE id=%s", (doc_id,))
         self.clean_deleted()
 
     def clean_deleted(self):
         with self.connect() as db:
-            ids = [r[0] for r in db.execute("SELECT id FROM documents WHERE deleted=1")]
+            ids = [r["id"] for r in db.execute("SELECT id FROM documents WHERE deleted=1")]
         for doc_id in ids:
             try:
                 path = self.files / doc_id
@@ -323,7 +286,7 @@ class Library:
             except OSError:
                 continue  # A browser may still hold the PDF open on Windows.
             with self.connect() as db:
-                db.execute("DELETE FROM documents WHERE id=? AND deleted=1", (doc_id,))
+                db.execute("DELETE FROM documents WHERE id=%s AND deleted=1", (doc_id,))
 
     def queue(self, doc_id, data):
         langs = [data.get("source_lang", "en"), data.get("target_lang", "zh-CN")]
@@ -332,18 +295,17 @@ class Library:
         if langs[0].lower() == langs[1].lower():
             raise LibraryError("源语言和目标语言应当不同。")
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            if self.row(db, doc_id)["status"] in ("queued", "running"):
+            if self.row(db, doc_id, lock="update")["status"] in ("queued", "running"):
                 raise LibraryError("该文档已有翻译任务。", 409)
-            if not db.execute("SELECT api_key FROM settings").fetchone()[0]:
+            if not db.execute("SELECT api_key FROM settings").fetchone()["api_key"]:
                 raise LibraryError("请先在翻译设置中保存网关密钥。")
             db.execute("""UPDATE documents SET status='queued',message='等待翻译',error='',progress=0,
-                updated_at=?,source_lang=?,target_lang=? WHERE id=?""", (now(), *langs, doc_id))
+                updated_at=%s,source_lang=%s,target_lang=%s WHERE id=%s""", (now(), *langs, doc_id))
             queued = self.public(self.row(db, doc_id))
         self.wakeup.set()
         return queued
 
-    def file(self, doc_id, kind):
+    def file(self, doc_id, kind, revision=None):
         if kind not in ("original", "mono", "dual"):
             raise LibraryError("未知的文档版本。", 404)
         with self.connect() as db:
@@ -352,6 +314,8 @@ class Library:
             if kind != "original":
                 if not row["result_dir"]:
                     raise LibraryError("该译文尚未生成。", 404)
+                if revision is not None and revision != row["result_dir"]:
+                    raise LibraryError("译本已更新，请重新打开文档。", 409)
                 directory /= row["result_dir"]
             path = directory / (kind + ".pdf")
             if not path.is_file():
@@ -390,16 +354,15 @@ class Library:
                 return
             with self.connect() as db:
                 db.execute("""UPDATE documents SET status='failed',message='翻译已中断',
-                    error='上次服务退出时翻译尚未完成，可以重新翻译。',updated_at=? WHERE status='running'""", (now(),))
+                    error='上次服务退出时翻译尚未完成，可以重新翻译。',updated_at=%s WHERE status='running'""", (now(),))
             while not self.stopped.is_set():
                 self.wakeup.clear()
                 self.clean_deleted()
                 with self.connect() as db:
-                    db.execute("BEGIN IMMEDIATE")
                     row = db.execute("""SELECT * FROM documents WHERE status='queued' AND deleted=0
-                        ORDER BY updated_at,id LIMIT 1""").fetchone()
+                        ORDER BY updated_at,id LIMIT 1 FOR UPDATE""").fetchone()
                     if row:
-                        db.execute("UPDATE documents SET status='running',message='正在启动翻译引擎',updated_at=? WHERE id=?",
+                        db.execute("UPDATE documents SET status='running',message='正在启动翻译引擎',updated_at=%s WHERE id=%s",
                                    (now(), row["id"]))
                 if row:
                     self.translate(row)
@@ -414,8 +377,8 @@ class Library:
 
         def progress(percent, message):
             with self.connect() as db:
-                db.execute("""UPDATE documents SET progress=max(progress,?),message=?,updated_at=?
-                    WHERE id=? AND status='running'""",
+                db.execute("""UPDATE documents SET progress=greatest(progress,%s),message=%s,updated_at=%s
+                    WHERE id=%s AND status='running'""",
                            (min(99, max(1, int(percent))), message, now(), doc_id))
         try:
             settings = engine_settings(self.settings(private=True))
@@ -432,7 +395,7 @@ class Library:
                     shutil.move(str(paths[kind]), result / (kind + ".pdf"))
             with self.connect() as db:
                 db.execute("""UPDATE documents SET status='completed',progress=100,message='翻译完成',error='',
-                    updated_at=?,result_dir=?,result_source_lang=source_lang,result_target_lang=target_lang WHERE id=?""",
+                    updated_at=%s,result_dir=%s,result_source_lang=source_lang,result_target_lang=target_lang WHERE id=%s""",
                            (now(), result.name, doc_id))
         except Exception as exc:
             if result:
@@ -441,15 +404,15 @@ class Library:
             if key:
                 error = error.replace(key, "[已隐藏]")
             with self.connect() as db:
-                db.execute("UPDATE documents SET status='failed',message='翻译失败',error=?,updated_at=? WHERE id=?",
+                db.execute("UPDATE documents SET status='failed',message='翻译失败',error=%s,updated_at=%s WHERE id=%s",
                            (error[:1200], now(), doc_id))
             return
         if row["result_dir"]:
             shutil.rmtree(folder / row["result_dir"], ignore_errors=True)
 
 
-def register_library(app, root=None):
-    library = Library(root or os.environ.get("PDF2ZH_LIBRARY_DIR") or SERVER / "library-data")
+def register_library(app, root=None, dsn=None):
+    library = Library(root or os.environ.get("PDF2ZH_LIBRARY_DIR") or SERVER / "library-data", dsn=dsn)
     forwarded = docker_peers(os.environ.get("PDF2ZH_DOCKER_HOST"))
     web = Blueprint("library", __name__)
 
@@ -558,7 +521,7 @@ def register_library(app, root=None):
 
     @web.get("/api/documents/<doc_id>/files/<kind>")
     def file(doc_id, kind):
-        path, name = library.file(doc_id, kind)
+        path, name = library.file(doc_id, kind, request.args.get("revision"))
         return send_file(path, mimetype="application/pdf", download_name=name,
                          as_attachment=request.args.get("download") == "1", conditional=True)
 
@@ -590,6 +553,20 @@ def register_library(app, root=None):
             raise LibraryError("页码超出文档范围。", 404)
         return jsonify(columns=columns)
 
+    @web.get("/api/documents/<doc_id>/reading-layout/<int:number>")
+    def reading_layout(doc_id, number):
+        from .reading_layout import paired_page_frame
+
+        original, _ = library.file(doc_id, "original")
+        translated, _ = library.file(doc_id, "mono")
+        try:
+            frame = paired_page_frame(original, translated, number)
+        except IndexError:
+            raise LibraryError("页码超出文档范围。", 404)
+        return jsonify(frame=frame)
+
+    from .web_annotations import register_annotations
+    register_annotations(web, library)
     app.register_blueprint(web)
     library.start()
     return library

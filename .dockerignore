@@ -17,3 +17,6 @@ server/webui/**
 !server/webui/*.svg
 !server/webui/pdfjs/
 !server/webui/pdfjs/**
+!server/webui/vendor/
+!server/webui/vendor/marked/
+!server/webui/vendor/marked/**

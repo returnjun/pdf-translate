@@ -1,0 +1,26 @@
+.pdf-annotation-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.pdf-annotation-mark {
+  position: absolute;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: rgb(240 195 65 / 34%);
+  box-shadow: inset 0 -1px 0 rgb(142 98 15 / 52%);
+  pointer-events: none;
+}
+
+.pdf-annotation-mark:focus-visible {
+  outline: 2px solid #59430d;
+  outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  .pdf-annotation-mark { border-bottom: 2px solid Highlight; }
+}

@@ -7,6 +7,10 @@
 /data/
 .cache/
 *.pdf
+# Public reading example generated from the repository's two-page solar study.
+!/docs/examples/solar-study/original.pdf
+!/docs/examples/solar-study/zh-CN.pdf
+!/docs/examples/solar-study/bilingual.pdf
 *.sqlite
 *.sqlite-*
 *.sqlite3
