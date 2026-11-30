@@ -29,6 +29,10 @@ class ProviderError(Exception):
         self.upstream_status = upstream_status
 
 
+class OutputLimitError(ProviderError):
+    """The upstream protocol explicitly reported exhausting its output budget."""
+
+
 def gateway_base_url(value, protocol=OPENAI_CHAT):
     if not isinstance(protocol, str) or protocol not in PROTOCOLS:
         raise ProviderError("请选择支持的接口协议。", code=400)
@@ -106,7 +110,7 @@ def _text_blocks(blocks, kind):
 def response_text(protocol, result, status=200):
     """Only accept completed assistant text from the selected wire format."""
     text = ""
-    incomplete = False
+    incomplete = limited = refused = False
     if not isinstance(result, dict) or result.get("error"):
         result = {}
     if protocol == OPENAI_CHAT:
@@ -114,20 +118,36 @@ def response_text(protocol, result, status=200):
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
             choice = choices[0]
             message = choice.get("message")
-            if isinstance(message, dict) and not message.get("refusal"):
+            if isinstance(message, dict):
                 text = message.get("content")
-            incomplete = choice.get("finish_reason") in ("length", "content_filter")
+                refused = bool(message.get("refusal"))
+            refused = refused or choice.get("finish_reason") == "content_filter"
+            limited = choice.get("finish_reason") == "length"
     elif protocol == ANTHROPIC_MESSAGES:
         if result.get("type") == "message" and result.get("role") == "assistant":
             text = _text_blocks(result.get("content"), "text")
-            incomplete = result.get("stop_reason") in ("max_tokens", "model_context_window_exceeded", "refusal")
+            reason = result.get("stop_reason")
+            refused, limited = reason == "refusal", reason == "max_tokens"
+            incomplete = reason == "model_context_window_exceeded"
     elif protocol == OPENAI_RESPONSES:
         output = result.get("output")
-        if result.get("object") == "response" and isinstance(output, list):
+        if result.get("object") == "response":
             incomplete = result.get("status") != "completed"
-            text = "".join(_text_blocks(item.get("content"), "output_text") for item in output
-                           if isinstance(item, dict) and item.get("type") == "message" and
-                           item.get("role") == "assistant")
+            details = result.get("incomplete_details")
+            reason = details.get("reason") if isinstance(details, dict) else None
+            limited = result.get("status") == "incomplete" and reason == "max_output_tokens"
+            refused = reason == "content_filter"
+            if isinstance(output, list):
+                assistant = [item['content'] for item in output if isinstance(item, dict) and
+                             item.get('type') == 'message' and item.get('role') == 'assistant' and
+                             isinstance(item.get('content'), list)]
+                refused = refused or any(isinstance(block, dict) and block.get('type') == 'refusal'
+                                         for blocks in assistant for block in blocks)
+                text = ''.join(_text_blocks(blocks, 'output_text') for blocks in assistant)
+    if refused:
+        raise ProviderError("模型拒绝回答或网关过滤了回复。", upstream_status=status)
+    if limited:
+        raise OutputLimitError("模型已用尽本次请求的输出额度。", upstream_status=status)
     if incomplete:
         raise ProviderError("模型没有完成文本回复，请检查输出限制和模型策略。", upstream_status=status)
     if not isinstance(text, str) or not text.strip():

@@ -11,6 +11,7 @@ import requests
 from flask import Flask
 from werkzeug.serving import make_server
 
+from postgres_test import isolated_postgres
 from utils.web_library import register_library
 
 
@@ -23,9 +24,9 @@ class LiveTranslationTest(unittest.TestCase):
             "model": os.environ["PDF2ZH_LIVE_MODEL"],
             "api_key": os.environ["PDF2ZH_LIVE_API_KEY"],
         }
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, isolated_postgres() as dsn:
             app = Flask(__name__)
-            library = register_library(app, directory)
+            library = register_library(app, directory, dsn=dsn)
             server = make_server("127.0.0.1", 0, app)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -59,8 +60,8 @@ class LiveTranslationTest(unittest.TestCase):
                 self.assertEqual(state["status"], "completed", state.get("error"))
                 self.assertEqual(state["progress"], 100)
                 with library.connect() as db:
-                    row = db.execute("SELECT status,progress,result_target_lang FROM documents WHERE id=?", (doc_id,)).fetchone()
-                    self.assertEqual(tuple(row), ("completed", 100, "zh-CN"))
+                    row = db.execute("SELECT status,progress,result_target_lang FROM documents WHERE id=%s", (doc_id,)).fetchone()
+                    self.assertEqual(tuple(row.values()), ("completed", 100, "zh-CN"))
                 lengths = {}
                 for kind in ("mono", "dual"):
                     response = requests.get(doc_url + "/files/" + kind, timeout=10)
@@ -73,7 +74,7 @@ class LiveTranslationTest(unittest.TestCase):
                             self.assertIn("sunlight", text)
                     lengths[kind] = len(response.content)
                 print(f"{settings['protocol']} {settings['model']} verify={report['elapsed_ms']}ms "
-                      f"upload={upload.status_code} queue={queued.status_code} db={tuple(row)} "
+                      f"upload={upload.status_code} queue={queued.status_code} db={tuple(row.values())} "
                       f"observed_progress={sorted(progress)} bytes={lengths}", flush=True)
             finally:
                 server.shutdown()

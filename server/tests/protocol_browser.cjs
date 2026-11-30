@@ -16,10 +16,12 @@ import sys, threading
 from tempfile import TemporaryDirectory
 from flask import Flask
 from werkzeug.serving import make_server
+sys.path.insert(0, 'tests')
+from postgres_test import isolated_postgres
 from utils.web_library import register_library
-with TemporaryDirectory() as tmp:
+with TemporaryDirectory() as tmp, isolated_postgres() as dsn:
     app = Flask(__name__)
-    library = register_library(app, tmp)
+    library = register_library(app, tmp, dsn=dsn)
     server = make_server('127.0.0.1', 0, app, threaded=True)
     thread = threading.Thread(target=server.serve_forever)
     thread.start()

@@ -1,5 +1,6 @@
-import { PdfReader } from "./pdf-reader.js";
+import { PdfReader, minZoom, maxZoom } from "./pdf-reader.js";
 import { createFileManager } from "./file-manager.js";
+import { createAnnotations } from "./annotations.js";
 
 const byId = id => document.getElementById(id);
 const ns = "http://www.w3.org/2000/svg";
@@ -15,7 +16,28 @@ const modelProtocols = {
   anthropic_messages: {label: "Anthropic Messages", path: "/messages"},
 };
 const library = createFileManager({api, element, icon, control, input, dialog, formDialog, toast, active, labels, meta});
-const reader = { doc: null, mode: "original", layout: "", request: 0, error: "", page: 1, view: null };
+const reader = { doc: null, mode: "original", layout: "", request: 0, error: "", page: 1, zoom: 1, view: null };
+let annotationNavigation = 0;
+const annotations = createAnnotations({
+  api, element, toast, viewer: byId("viewer"), listButton: byId("annotation-list"),
+  async navigateTo(annotation) {
+    if (!reader.doc || annotation.stale) return;
+    const navigation = ++annotationNavigation;
+    if (reader.mode !== "dual" && reader.mode !== annotation.kind) {
+      reader.mode = annotation.kind;
+      renderReader();
+    } else if (reader.mode === "dual" && reader.view?.layoutUrl) {
+      const view = reader.view;
+      const [left, top, right, bottom] = await view.crop(annotation.page);
+      if (view !== reader.view || navigation !== annotationNavigation) return;
+      if (!annotation.rects.some(([l, t, r, b]) => l < right && r > left && t < bottom && b > top)) {
+        byId("dual-layout").value = "full";
+        renderReader();
+      }
+    }
+    reader.view?.goToAnnotation(annotation);
+  },
+});
 let toastTimer, pollTimer, pendingModelProbe, dialogVersion = 0;
 
 function element(tag, className, content) {
@@ -109,9 +131,19 @@ function movePage(value) {
   reader.view?.goTo(reader.page);
 }
 
+function updateZoomControls(zoom) {
+  reader.zoom = zoom;
+  byId("zoom").value = Number((zoom * 100).toFixed(1));
+  byId("zoom").disabled = !reader.doc;
+  byId("zoom-out").disabled = !reader.doc || zoom <= minZoom;
+  byId("zoom-in").disabled = !reader.doc || zoom >= maxZoom;
+  byId("zoom-fit").disabled = !reader.doc;
+}
+
 function renderReader() {
   const doc = reader.doc;
   if (!doc) return;
+  annotations.setDocument(doc);
   byId("reader-title").textContent = doc.name;
   const status = labels[doc.status] || doc.status;
   byId("reader-meta").textContent = [meta(doc), status].filter(Boolean).join(" · ");
@@ -133,7 +165,7 @@ function renderReader() {
     progress.removeAttribute("value");
     progress.setAttribute("aria-label", "等待翻译进度");
   }
-  const available = { original: true, mono: doc.has_mono, split: doc.has_mono, dual: doc.has_dual };
+  const available = { original: true, mono: doc.has_mono, dual: doc.has_mono && doc.has_dual };
   if (!available[reader.mode]) reader.mode = "original";
   reader.page = Math.min(reader.page, totalPages());
   updatePageControls();
@@ -144,7 +176,7 @@ function renderReader() {
     button.classList.toggle("active", mode === reader.mode);
     button.setAttribute("aria-pressed", String(mode === reader.mode));
   });
-  const kind = reader.mode === "split" ? "mono" : reader.mode;
+  const kind = reader.mode;
   const fileLabel = kind === "dual" ? modeLabels.dual : modeLabels[kind] + " PDF";
   const url = fileUrl(doc.id, kind);
   byId("open-file").href = url;
@@ -153,22 +185,27 @@ function renderReader() {
   byId("open-file").title = "在新窗口打开" + fileLabel + "，可搜索和选择文档文本";
   byId("open-file").setAttribute("aria-label", byId("open-file").title);
   byId("download-file").setAttribute("aria-label", byId("download-file").title);
-  const zoom = Number(byId("zoom").value);
   byId("dual-layout-control").hidden = kind !== "dual";
   const focus = kind === "dual" && byId("dual-layout").value === "focus";
-  const signature = [doc.id, reader.mode, focus, doc.status === "completed" && reader.mode !== "original" ? doc.updated_at : ""].join("/");
+  const signature = [doc.id, reader.mode, focus, kind === "original" ? "" : doc.mono_revision].join("/");
   if (signature !== reader.layout) {
     const position = reader.view?.position() || {page: reader.page, fraction: 0};
     reader.view?.destroy();
     reader.layout = signature;
-    const sources = (reader.mode === "split" ? ["original", "mono"] : [kind]).map(type => ({
-      kind: type, label: modeLabels[type], url: fileUrl(doc.id, type),
-      layoutUrl: focus ? url + "/layout/" : null,
+    const sources = (kind === "dual" ? ["original", "mono"] : [kind]).map(type => ({
+      kind: type, label: modeLabels[type], revision: type === "original" ? "original" : doc.mono_revision,
+      url: fileUrl(doc.id, type) + (type === "mono" ? "?revision=" + encodeURIComponent(doc.mono_revision) : ""),
     }));
-    reader.view = new PdfReader(byId("viewer"), sources, zoom, position, page => {
-      reader.page = page;
-      updatePageControls();
+    updateZoomControls(reader.zoom);
+    reader.view = new PdfReader(byId("viewer"), {
+      sources, layoutUrl: focus ? docPath(doc.id) + "/reading-layout/" : null,
+      zoom: reader.zoom, position, onZoom: updateZoomControls,
+      onPage: page => {
+        reader.page = page;
+        updatePageControls();
+      },
     });
+    annotations.setView(reader.view);
     reader.view.open();
   }
   document.title = doc.name + " · pdf-translate";
@@ -184,7 +221,7 @@ async function loadReader(id) {
     byId("library-back").href = library.returnHref(doc);
     reader.error = "";
     renderReader();
-    if (finished) toast("翻译完成，可以查看译文和双语 PDF 了。");
+    if (finished) toast("翻译完成，可以查看译文和双语 PDF。");
   } catch (error) {
     if (routeId() !== id || reader.request !== request) return;
     if (error.status === 404) { toast("文档已不存在。"); location.hash = "library"; }
@@ -210,11 +247,15 @@ function switchRoute() {
   byId("shell").classList.toggle("reading", Boolean(id));
   if (byId("modal").open) byId("modal").close();
   reader.doc = null;
+  annotations.setDocument(null);
+  annotations.setView(null);
   reader.mode = "original";
   reader.page = 1;
   reader.view?.destroy();
   reader.view = null;
   updatePageControls();
+  updateZoomControls(reader.zoom);
+  byId("dual-layout-control").hidden = true;
   reader.layout = "";
   reader.error = "";
   byId("viewer").replaceChildren();
@@ -459,7 +500,11 @@ byId("page-number").onchange = event => movePage(event.target.value);
 byId("page-number").onkeydown = event => {
   if (event.key === "Enter") { movePage(event.target.value); event.target.blur(); }
 };
-byId("zoom").onchange = event => reader.view?.setZoom(Number(event.target.value));
+byId("zoom-out").onclick = () => reader.view?.stepZoom(-1);
+byId("zoom-in").onclick = () => reader.view?.stepZoom(1);
+byId("zoom-fit").onclick = () => reader.view?.setZoom(1);
+byId("zoom").onchange = event => reader.view?.setZoom(event.target.valueAsNumber / 100);
+byId("zoom").onkeydown = event => { if (event.key === "Enter") event.target.blur(); };
 byId("dual-layout").onchange = renderReader;
 document.querySelectorAll("[data-mode]").forEach(button => {
   button.onclick = () => { reader.mode = button.dataset.mode; renderReader(); };

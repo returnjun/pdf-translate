@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pymupdf
 
-from utils.reading_layout import dual_columns
+from utils.reading_layout import dual_columns, paired_page_frame
 
 
 class BilingualLayoutTests(unittest.TestCase):
@@ -53,3 +53,30 @@ class BilingualLayoutTests(unittest.TestCase):
             page.insert_text((100, 220), "Single page")
             pdf.save(self.dual)
         self.assertEqual(dual_columns(self.dual, self.original, 1), ())
+
+    def test_individual_pdfs_share_a_frame_that_contains_both_sets_of_marks(self):
+        mono = self.original.with_name("mono.pdf")
+        for path, box in ((self.original, (94, 125, 455, 720)), (mono, (115, 98, 565, 760))):
+            path.unlink(missing_ok=True)
+            with pymupdf.open() as pdf:
+                page = pdf.new_page(width=600, height=800)
+                page.draw_rect(pymupdf.Rect(box))
+                page.insert_text((18, 480), "arXiv: edition", rotate=90)
+                pdf.save(path)
+        left, top, right, bottom = paired_page_frame(self.original, mono, 1)
+        self.assertGreater(left * 600, 20)
+        self.assertLess(left * 600, 94)
+        self.assertLess(top * 800, 98)
+        self.assertGreater(right * 600, 565)
+        self.assertGreater(bottom * 800, 760)
+
+    def test_a_different_page_size_or_missing_partner_uses_the_full_page(self):
+        mono = self.original.with_name("mono.pdf")
+        with pymupdf.open() as pdf:
+            pdf.new_page(width=800, height=600)
+            pdf.new_page()
+            pdf.save(mono)
+        self.assertEqual(paired_page_frame(self.original, mono, 1), ())
+        self.assertEqual(paired_page_frame(self.original, mono, 2), ())
+        with self.assertRaises(IndexError):
+            paired_page_frame(self.original, mono, 3)
