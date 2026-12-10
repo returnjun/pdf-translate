@@ -18,6 +18,9 @@ a.crumb:hover { background: #e4eddf; }
 .file-info { display: flex; justify-content: center; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; color: var(--muted); font-size: .73rem; }
 .file-info .pill { font-size: inherit; }
 .file-info .pill::before { width: 5px; height: 5px; }
+.file-progress { display: flex; align-items: center; gap: 7px; width: min(100%, 9rem); margin: 8px 0 0; }
+.file-progress progress { flex: 1; min-width: 0; max-width: none; height: .45rem; }
+.file-progress-percent { font-size: .74rem; font-variant-numeric: tabular-nums; color: var(--green); }
 .item-path { margin-top: 8px; color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .7rem; }
 .file-actions { position: absolute; top: 5px; right: 5px; display: grid; place-items: center; width: 30px; height: 30px; background: transparent; border: none; border-radius: 5px; color: #647560; }
 .file-actions:hover, .file-actions:focus-visible { background: #dfe9d8; color: var(--green); }

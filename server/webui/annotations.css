@@ -1,10 +1,19 @@
 .annotation-panel,
-.annotation-ask {
+.annotation-selection-menu {
   position: fixed;
   z-index: 4;
   box-shadow: 0 8px 28px #192d2230;
 }
-.annotation-ask { z-index: 5; white-space: nowrap; }
+.annotation-selection-menu {
+  z-index: 5;
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid #b6c8b7;
+  border-radius: 9px;
+  background: #fff;
+  white-space: nowrap;
+}
 .annotation-panel {
   display: flex;
   flex-direction: column;
@@ -27,6 +36,37 @@
 }
 #annotation-card > :is(.annotation-head,.annotation-actions,.annotation-composer,.annotation-hint,.annotation-error) { flex: none; }
 .annotation-head { justify-content: space-between; }
+.annotation-modes {
+  display: flex;
+  flex: none;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+}
+.annotation-modes .button { border-radius: 5px 5px 0 0; color: var(--muted); }
+.annotation-modes .button[aria-pressed="true"] { color: var(--green); box-shadow: inset 0 -2px var(--green); }
+.annotation-personal { display: flex; flex: 1 1 0; min-height: 0; flex-direction: column; gap: 10px; }
+.annotation-note-text, .annotation-note-editor {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  line-height: 1.65;
+  color: var(--ink);
+}
+.annotation-note-text { margin: 0; }
+.annotation-note-editor {
+  width: 100%;
+  resize: none;
+  padding: 9px 11px;
+  border: 1px solid #bac7b8;
+  border-radius: 6px;
+  background: #fff;
+}
+.annotation-note-conflict { max-height: 32%; overflow: auto; padding: 6px 9px; background: #f4f6ec; }
+.annotation-note-conflict summary { cursor: pointer; }
+.annotation-note-conflict p { margin: 5px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 #annotation-card .annotation-head { cursor: grab; user-select: none; touch-action: none; }
 #annotation-card .annotation-head:active { cursor: grabbing; }
 .annotation-move-title {
@@ -135,6 +175,7 @@
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
+.annotation-list-item .annotation-list-note { color: var(--green); font-size: .81em; font-weight: 400; }
 .annotation-resize {
   position: absolute;
   z-index: 1;

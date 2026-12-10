@@ -15,19 +15,18 @@ const setup = `
 import base64, json, sys, threading
 from tempfile import TemporaryDirectory
 import pymupdf
-from flask import Flask
 from werkzeug.serving import make_server
 sys.path.insert(0, 'tests')
-from postgres_test import isolated_postgres
-from utils.web_library import register_library
+from postgres_test import isolated_postgres, owner_test_app
 with TemporaryDirectory() as root, isolated_postgres() as dsn, pymupdf.open() as pdf:
     pdf.new_page().insert_text((72, 90), "Literature search methods", fontsize=20)
-    app = Flask(__name__)
-    library = register_library(app, root, dsn=dsn)
+    app, credentials = owner_test_app(root, dsn)
+    library = app.extensions["pdf_library"]
     server = make_server('127.0.0.1', 0, app, threaded=True)
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
-    print(json.dumps({'port': server.server_port, 'pdf': base64.b64encode(pdf.tobytes()).decode()}), flush=True)
+    print(json.dumps({'port': server.server_port, 'pdf': base64.b64encode(pdf.tobytes()).decode(),
+                      'credentials': credentials}), flush=True)
     try:
         sys.stdin.read()
     finally:
@@ -37,11 +36,12 @@ with TemporaryDirectory() as root, isolated_postgres() as dsn, pymupdf.open() as
         library.close()
 `;
 
-async function checkLibrary(baseURL, bytes, screenshots) {
+async function checkLibrary(baseURL, bytes, credentials, screenshots) {
   const executablePath = process.env.PDF2ZH_TEST_BROWSER;
   const browser = await chromium.launch(executablePath ? { executablePath } : { channel: "chrome" });
   try {
     const page = await browser.newPage({ baseURL, viewport: { width: 1440, height: 900 } });
+    assert.equal((await page.request.post("/api/login", { data: credentials })).status(), 200);
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     const card = (kind, id) => page.locator(`#file-grid [data-kind="${kind}"][data-id="${id}"]`);
@@ -139,8 +139,8 @@ async function run() {
     const lines = readline.createInterface({ input: server.stdout });
     const { value } = await lines[Symbol.asyncIterator]().next();
     assert(value, "Temporary PDF library did not start");
-    const { port, pdf } = JSON.parse(value);
-    await checkLibrary("http://127.0.0.1:" + port, Buffer.from(pdf, "base64"), process.argv[2]);
+    const { port, pdf, credentials } = JSON.parse(value);
+    await checkLibrary("http://127.0.0.1:" + port, Buffer.from(pdf, "base64"), credentials, process.argv[2]);
   } finally {
     server.stdin.end();
     await exited;

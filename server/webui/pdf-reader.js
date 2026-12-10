@@ -1,6 +1,8 @@
 // PDF pages share one scroll surface. Only nearby pages own drawing buffers.
-const assets = "/webui/pdfjs/";
+import {fullPage, pdfEngine} from "./pdf-resources.js";
+
 const tileSize = 2048;
+const previewDelay = 120;
 export const minZoom = 0.25;
 export const maxZoom = 8;
 
@@ -42,8 +44,6 @@ function clearDrawingBuffers(state) {
   for (const tile of state.preview) discard(tile);
   state.preview.length = 0;
 }
-
-const fullPage = [0, 0, 1, 1];
 
 function frame(viewport, bounds = fullPage) {
   const [left, top, right, bottom] = bounds;
@@ -94,18 +94,18 @@ function selectionRects(range) {
 }
 
 export class PdfReader {
-  constructor(viewer, {sources, layoutUrl, zoom, position, onPage, onZoom}) {
+  constructor(viewer, {sources, resources, layoutUrl, zoom, position, onPage, onZoom, allowExternalOpen = true}) {
     this.viewer = viewer;
+    this.allowExternalOpen = allowExternalOpen;
     this.sources = sources;
+    this.resources = resources;
     this.paired = sources.length > 1;
     this.layoutUrl = layoutUrl;
-    this.layouts = new Map();
     this.controller = new AbortController();
     this.zoom = zoom;
     this.bookmark = position;
     this.onPage = onPage;
     this.onZoom = onZoom;
-    this.tasks = [];
     this.rows = [];
     this.nearby = new Map();
     this.annotations = new Map();
@@ -153,17 +153,7 @@ export class PdfReader {
   }
 
   crop(number) {
-    if (!this.layouts.has(number)) {
-      const request = fetch(this.layoutUrl + number, {signal: this.controller.signal}).then(async response => {
-        if (!response.ok) return fullPage;
-        const {frame: bounds} = await response.json();
-        return Array.isArray(bounds) && bounds.length === 4 &&
-          bounds.every(n => Number.isFinite(n) && n >= 0 && n <= 1) &&
-          bounds[0] < bounds[2] && bounds[1] < bounds[3] ? bounds : fullPage;
-      }).catch(() => fullPage);
-      this.layouts.set(number, request);
-    }
-    return this.layouts.get(number);
+    return this.resources.frame(this.layoutUrl(number));
   }
 
   setPaperFrame(cell, viewport, bounds) {
@@ -175,23 +165,23 @@ export class PdfReader {
 
   async open() {
     this.viewer.replaceChildren(node("div", "page-state", "正在打开 PDF…"));
+    const pageNumber = this.bookmark.page;
+    const prefetch = setTimeout(() => {
+      for (const source of this.sources) this.resources.preview(source, pageNumber);
+    }, previewDelay);
+    this.openingPreview = prefetch;
     try {
-      const pdfjs = await import("/webui/pdfjs/pdf.mjs");
+      const [pdfjs, documents, initialFrame] = await Promise.all([
+        pdfEngine(), Promise.all(this.sources.map(source => this.resources.pdf(source.url))),
+        this.layoutUrl ? this.crop(pageNumber) : fullPage,
+      ]);
+      if (this.closed) return;
+      const referencePages = await Promise.all(documents.map(pdf => pdf.getPage(Math.min(pageNumber, pdf.numPages))));
       if (this.closed) return;
       this.TextLayer = pdfjs.TextLayer;
-      pdfjs.GlobalWorkerOptions.workerSrc = assets + "pdf.worker.mjs";
-      this.tasks = this.sources.map(source => pdfjs.getDocument({
-        url: source.url, cMapUrl: assets + "cmaps/", cMapPacked: true,
-        standardFontDataUrl: assets + "standard_fonts/", wasmUrl: assets + "wasm/",
-        iccUrl: assets + "iccs/", isEvalSupported: false,
-      }));
-      const documents = await Promise.all(this.tasks.map(task => task.promise));
-      const firstPages = await Promise.all(documents.map(pdf => pdf.getPage(1)));
-      const firstFrame = this.layoutUrl ? await this.crop(1) : fullPage;
-      if (this.closed) return;
       this.sources.forEach((source, index) => {
         source.pdf = documents[index];
-        source.firstSize = firstPages[index].getViewport({scale: 1});
+        source.referenceSize = referencePages[index].getViewport({scale: 1});
       });
       this.pageCount = Math.max(...documents.map(pdf => pdf.numPages));
       this.stack = node("div", "pdf-stack");
@@ -206,7 +196,7 @@ export class PdfReader {
           if (this.paired) {
             const caption = node("figcaption", "pdf-caption");
             caption.append(node("span", "", label + " · 第 " + number + " 页"));
-            caption.append(externalLink(source, "单独打开"));
+            if (this.allowExternalOpen) caption.append(externalLink(source, "单独打开"));
             figure.append(caption);
           }
           const paper = node("div", "pdf-paper");
@@ -218,7 +208,7 @@ export class PdfReader {
           figure.append(paper);
           row.append(figure);
           const cell = {paper, source, number, row};
-          this.setPaperFrame(cell, source.firstSize, firstFrame);
+          this.setPaperFrame(cell, source.referenceSize, initialFrame);
           return cell;
         });
         this.rows.push({row, cells});
@@ -229,10 +219,16 @@ export class PdfReader {
       this.restorePosition(this.bookmark);
     } catch {
       if (this.closed) return;
-      this.closeDocuments();
-      const state = retryMessage("PDF 读取失败，可以重试或在新窗口打开。", () => this.open());
-      for (const source of this.sources) state.append(externalLink(source, "打开" + source.label));
+      const state = retryMessage("PDF 读取失败，请重新加载。", () => {
+        for (const source of this.sources) this.resources.forgetPdf(source.url);
+        this.open();
+      });
+      if (this.allowExternalOpen) {
+        for (const source of this.sources) state.append(externalLink(source, "打开" + source.label));
+      }
       this.viewer.replaceChildren(state);
+    } finally {
+      clearTimeout(prefetch);
     }
   }
 
@@ -534,7 +530,7 @@ export class PdfReader {
     const density = Math.max(this.paired ? 2 : 1, (window.devicePixelRatio || 1) * pinch);
     const margin = Math.min(400, (box.bottom - box.top) / 2, tileSize / (2 * density));
     const first = this.rowAt(box.top - margin), last = this.rowAt(box.bottom + margin);
-    const candidates = [];
+    const candidates = [], previews = [];
     const selection = document.getSelection();
     for (const [cell, state] of this.nearby) {
       if (cell.number >= first + 1 && cell.number <= last + 1) continue;
@@ -542,17 +538,25 @@ export class PdfReader {
       // Keep a user's selection intact while the corresponding canvases are recycled.
       if (text && selection && !selection.isCollapsed && selection.containsNode(text, true)) {
         clearDrawingBuffers(state);
+        state.drawn = false;
       } else {
         this.release(cell, state);
       }
     }
     for (let index = first; index <= last; index++) {
       for (const cell of this.rows[index].cells) {
+        if (!this.nearby.has(cell)) this.loadPage(cell);
         const state = this.nearby.get(cell);
-        if (!state) this.loadPage(cell);
-        else if (state.page && !state.failed) this.planTiles(cell, state, box, margin, density, candidates);
+        if (state.failed) continue;
+        if (state.page) this.planTiles(cell, state, box, margin, density, candidates);
+        if (!state.drawn && !state.previewRequested) {
+          const visible = clippedRect(cell.paper.getBoundingClientRect(), box);
+          if (visible) previews.push({cell, state, area: (visible.right - visible.left) * (visible.bottom - visible.top)});
+        }
       }
     }
+    previews.sort((a, b) => b.area - a.area);
+    for (const {cell, state} of previews) this.requestPreview(cell, state);
     // Draw visible content before the next page, even after a large scrollbar jump.
     candidates.sort((a, b) => a.distance - b.distance);
     for (const item of candidates) {
@@ -580,6 +584,54 @@ export class PdfReader {
       this.schedule();
     } catch {
       this.pageError(cell, state);
+    }
+  }
+
+  requestPreview(cell, state) {
+    state.previewRequested = true;
+    const cached = this.resources.cachedPreview(cell.source, cell.number);
+    if (cached) {
+      this.showPreview(cell, state, cached);
+      return;
+    }
+    // Give PDF.js a head start. Only request a raster for pages that are still
+    // visible without pixels after a short wait.
+    state.previewTimer = setTimeout(async () => {
+      if (this.nearby.get(cell) !== state || state.drawn || state.failed ||
+          !clippedRect(cell.paper.getBoundingClientRect(), this.viewportBox())) {
+        state.previewRequested = false;
+        return;
+      }
+      const pending = this.resources.preview(cell.source, cell.number);
+      if (!pending) {
+        state.previewRequested = false;
+        return;
+      }
+      const image = await pending;
+      if (image) this.showPreview(cell, state, image);
+    }, previewDelay);
+  }
+
+  async showPreview(cell, state, blob) {
+    if (this.nearby.get(cell) !== state || state.drawn || state.failed) return;
+    const image = node("img", "pdf-preview");
+    image.alt = "";
+    image.draggable = false;
+    const url = URL.createObjectURL(blob);
+    image.src = url;
+    try {
+      const [bounds] = await Promise.all([this.layoutUrl ? this.crop(cell.number) : fullPage, image.decode()]);
+      if (this.nearby.get(cell) !== state || state.drawn || state.failed) return;
+      const [left, top, right, bottom] = bounds;
+      image.style.left = -100 * left / (right - left) + "%";
+      image.style.top = -100 * top / (bottom - top) + "%";
+      image.style.width = 100 / (right - left) + "%";
+      image.style.height = 100 / (bottom - top) + "%";
+      cell.paper.prepend(image);
+    } catch {
+      // Rendering with PDF.js can continue when a preview is unavailable.
+    } finally {
+      URL.revokeObjectURL(url);
     }
   }
 
@@ -615,7 +667,7 @@ export class PdfReader {
   planTiles(cell, state, box, margin, density, candidates) {
     const rect = cell.paper.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
-    this.updateTextLayer(cell, state, rect.width);
+    if (state.drawn) this.updateTextLayer(cell, state, rect.width);
     const pixelWidth = rect.width * density, pixelHeight = rect.height * density;
     const width = Math.ceil(pixelWidth), height = Math.ceil(pixelHeight);
     const signature = pixelWidth + "x" + pixelHeight + "@" + density;
@@ -687,6 +739,7 @@ export class PdfReader {
       if (this.nearby.get(cell) === state && state.tiles.get(key) === tile) {
         cell.paper.append(canvas);
         tile.task = null;
+        state.drawn = true;
       }
     } catch {
       if (this.nearby.get(cell) === state && state.tiles.get(key) === tile) this.pageError(cell, state);
@@ -705,21 +758,17 @@ export class PdfReader {
       this.release(cell, state);
       this.schedule();
     });
-    retry.append(externalLink(cell.source, "单独打开 PDF"));
+    if (this.allowExternalOpen) retry.append(externalLink(cell.source, "单独打开 PDF"));
     cell.paper.replaceChildren(retry);
   }
 
   release(cell, state) {
     this.nearby.delete(cell);
+    clearTimeout(state.previewTimer);
     clearDrawingBuffers(state);
     state.textLayer?.renderer.cancel();
     cell.paper.replaceChildren();
     state.page?.cleanup();
-  }
-
-  closeDocuments() {
-    for (const task of this.tasks) task.destroy().catch(() => {});
-    this.tasks = [];
   }
 
   destroy() {
@@ -727,11 +776,11 @@ export class PdfReader {
     this.clearSelectionAction();
     this.stopPan();
     this.controller.abort();
+    clearTimeout(this.openingPreview);
     cancelAnimationFrame(this.frame);
     this.resize.disconnect();
     this.density.removeEventListener("change", this.onDensity);
     for (const [cell, state] of this.nearby) this.release(cell, state);
-    this.closeDocuments();
     this.viewer.replaceChildren();
   }
 }

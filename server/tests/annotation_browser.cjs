@@ -23,7 +23,7 @@ async function body(response, status) {
 
 // Measure real PDF text and drag over it with the mouse. Avoid existing marks so
 // this run never opens somebody else's thread when the saved mark is revisited.
-function availableText(kind) {
+function availableText({kind, selectionLength}) {
   const viewer = document.querySelector("#viewer").getBoundingClientRect();
   for (const paper of document.querySelectorAll('.pdf-paper[data-kind="' + kind + '"]')) {
     const occupied = [...paper.querySelectorAll(".pdf-annotation-mark")].map(mark => mark.getBoundingClientRect());
@@ -33,7 +33,7 @@ function availableText(kind) {
       for (let i = 0; i < text.length - 2; i += 12) {
         const range = document.createRange();
         range.setStart(text, i);
-        range.setEnd(text, Math.min(i + 18, text.length));
+        range.setEnd(text, Math.min(i + selectionLength, text.length));
         const box = range.getBoundingClientRect();
         if (box.width < box.height || box.left < viewer.left + 2 || box.right > viewer.right - 4 ||
             box.top < viewer.top + 2 || box.bottom > viewer.bottom - 4 || !range.toString().trim()) continue;
@@ -52,7 +52,7 @@ function availableText(kind) {
   return null;
 }
 
-async function beginThread(page, kind, pageCount) {
+async function beginThread(page, kind, pageCount, action = "问 AI", selectionLength = 18) {
   const jump = page.locator("#page-number");
   let target;
   for (let pageNumber = 1; pageNumber <= pageCount; pageNumber++) {
@@ -60,7 +60,7 @@ async function beginThread(page, kind, pageCount) {
     await jump.press("Enter");
     const ready = page.locator('.pdf-paper[data-kind="' + kind + '"][data-page="' + pageNumber + '"] canvas').first();
     await ready.waitFor({timeout: 45000});
-    const handle = await page.waitForFunction(availableText, kind, {timeout: 1500}).catch(e => {
+    const handle = await page.waitForFunction(availableText, {kind, selectionLength}, {timeout: 1500}).catch(e => {
       if (e.name !== "TimeoutError") throw e;
       return null;
     });
@@ -75,7 +75,7 @@ async function beginThread(page, kind, pageCount) {
   await page.mouse.down();
   await page.mouse.move(target.right, target.y, {steps: 10});
   await page.mouse.up();
-  const ask = page.getByRole("button", {name: "问 AI", exact: true});
+  const ask = page.getByRole("button", {name: action, exact: true});
   const native = await page.evaluate(({left, right, y}) => {
     const selection = document.getSelection();
     const hit = x => {
@@ -290,7 +290,17 @@ async function run() {
     const page = await context.newPage(), api = context.request;
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
+    if (process.argv[3] === "--personal") {
+      const {checkPersonalReader} = require("./personal_reader_browser.cjs");
+      await checkPersonalReader({page, api, url, base, beginThread, body, responseOf});
+      assert.deepEqual(errors, []);
+      return;
+    }
     const request = path => api.get(new URL(path, url).href);
+    const username = process.env.PDF2ZH_TEST_OWNER, password = process.env.PDF2ZH_TEST_OWNER_PASSWORD;
+    if (username && password) {
+      await body(await api.post(new URL("/api/login", url).href, {data: {username, password}}), 200);
+    }
     const {document: doc} = await body(await request("/api/documents/" + docId), 200);
     if (process.argv[3] === "--history") {
       const id = process.argv[4];

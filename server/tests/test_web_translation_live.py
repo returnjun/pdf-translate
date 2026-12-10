@@ -47,18 +47,25 @@ class LiveTranslationTest(unittest.TestCase):
                 self.assertEqual(upload.status_code, 201)
                 doc_id = upload.json()["document"]["id"]
                 doc_url = f"{base}/documents/{doc_id}"
-                queued = requests.post(doc_url + "/translate", json={"source_lang": "en", "target_lang": "zh-CN"}, timeout=10)
+                request = {"source_lang": "en", "target_lang": "zh-CN", "only_untranslated": True}
+                queued = requests.post(doc_url + "/translate", json=request, timeout=10)
                 self.assertEqual(queued.status_code, 202)
+                self.assertEqual((queued.json()["document"]["status"], queued.json()["document"]["progress"]), ("queued", 0))
+                self.assertEqual(requests.post(doc_url + "/translate", json=request, timeout=10).status_code, 409)
                 deadline = time.monotonic() + 240
-                progress = set()
+                progress = [0]
                 while time.monotonic() < deadline:
                     state = requests.get(doc_url, timeout=10).json()["document"]
-                    progress.add(state["progress"])
+                    self.assertGreaterEqual(state["progress"], progress[-1])
+                    progress.append(state["progress"])
+                    if state["status"] == "running":
+                        self.assertLess(state["progress"], 100)
                     if state["status"] in ("failed", "completed"):
                         break
                     time.sleep(0.5)
                 self.assertEqual(state["status"], "completed", state.get("error"))
                 self.assertEqual(state["progress"], 100)
+                self.assertEqual(requests.post(doc_url + "/translate", json=request, timeout=10).status_code, 409)
                 with library.connect() as db:
                     row = db.execute("SELECT status,progress,result_target_lang FROM documents WHERE id=%s", (doc_id,)).fetchone()
                     self.assertEqual(tuple(row.values()), ("completed", 100, "zh-CN"))
@@ -75,7 +82,7 @@ class LiveTranslationTest(unittest.TestCase):
                     lengths[kind] = len(response.content)
                 print(f"{settings['protocol']} {settings['model']} verify={report['elapsed_ms']}ms "
                       f"upload={upload.status_code} queue={queued.status_code} db={tuple(row.values())} "
-                      f"observed_progress={sorted(progress)} bytes={lengths}", flush=True)
+                      f"observed_progress={sorted(set(progress))} bytes={lengths}", flush=True)
             finally:
                 server.shutdown()
                 thread.join()

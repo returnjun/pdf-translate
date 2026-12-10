@@ -1,9 +1,21 @@
-"""Compute an optional, display-only crop for paired PDF pages."""
+"""Compute display-only crops and quick previews for PDF reading."""
 
 from functools import lru_cache
 from math import isclose
 
 import pymupdf
+
+
+@lru_cache(maxsize=48)
+def page_preview(path, number):
+    # Library PDFs are immutable. Each translation revision has a new path.
+    with pymupdf.open(path) as pdf:
+        if not 1 <= number <= len(pdf):
+            raise IndexError("page outside document")
+        page = pdf[number - 1]
+        scale = min(1.25, 900 / max(1, page.rect.width, page.rect.height))
+        pixels = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False)
+        return pixels.tobytes("jpeg", jpg_quality=82)
 
 
 def _content_boxes(page, columns=1):

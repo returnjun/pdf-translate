@@ -65,18 +65,19 @@ class SQLiteImportTests(unittest.TestCase):
         self.assertEqual(first.file('doc', 'original')[0].read_bytes(), self.pdf)
         with first.connect() as db:
             self.assertEqual(db.execute("SELECT parent_id FROM folders WHERE id='a'").fetchone()['parent_id'], 'z')
-            row = db.execute("SELECT quote,summary,summary_through FROM annotations WHERE id='note'").fetchone()
-            self.assertEqual(tuple(row.values()), ('Sunlight powers a solar cell.', '第一轮术语约定', 1))
+            row = db.execute("SELECT quote,summary,summary_through,personal_note,note_version FROM annotations WHERE id='note'").fetchone()
+            self.assertEqual(tuple(row.values()), ('Sunlight powers a solar cell.', '第一轮术语约定', 1, '', 0))
             rows = db.execute("SELECT annotation_id,number,request_id,question,answer FROM annotation_turns ORDER BY number")
             self.assertEqual([tuple(r.values()) for r in rows], self.turns)
             self.assertEqual(db.execute("SELECT row_counts FROM sqlite_import").fetchone()['row_counts'],
                              dict(settings=1, documents=1, folders=2, annotations=1, annotation_turns=2))
             db.execute("UPDATE settings SET model='new-model'")
-            db.execute("UPDATE annotations SET summary='新版摘要'")
+            db.execute("UPDATE annotations SET summary='新版摘要',personal_note='我的理解',note_version=1")
         reopened = Library(self.root, self.dsn)
         self.assertEqual(reopened.settings()['model'], 'new-model')
         with reopened.connect() as db:
-            self.assertEqual(db.execute("SELECT summary FROM annotations").fetchone()['summary'], '新版摘要')
+            self.assertEqual(tuple(db.execute("SELECT summary,personal_note,note_version FROM annotations").fetchone().values()),
+                             ('新版摘要', '我的理解', 1))
         with closing(sqlite3.connect(self.legacy)) as source:
             self.assertEqual(source.execute("SELECT model FROM settings").fetchone()[0], 'legacy-reader')
             source.execute("UPDATE settings SET model='changed-after-cutover'")
@@ -97,6 +98,20 @@ class SQLiteImportTests(unittest.TestCase):
         self.assertEqual(recovered.get('doc')['name'], 'Solar.pdf')
         with recovered.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) AS n FROM annotation_turns").fetchone()['n'], 2)
+
+    def test_existing_postgres_gains_personal_notes_without_reimport(self):
+        first = Library(self.root, self.dsn)
+        with first.connect() as db:
+            # Reproduce an installed PostgreSQL schema from before user-authored notes.
+            db.execute("ALTER TABLE annotations DROP COLUMN personal_note, DROP COLUMN note_version")
+            fingerprint = db.execute("SELECT source_digest FROM sqlite_import").fetchone()['source_digest']
+        upgraded = Library(self.root, self.dsn)
+        with upgraded.connect() as db:
+            self.assertEqual(db.execute("SELECT personal_note,note_version FROM annotations").fetchone(),
+                             {'personal_note': '', 'note_version': 0})
+            self.assertEqual(db.execute("SELECT source_digest FROM sqlite_import").fetchone()['source_digest'], fingerprint)
+            turns = db.execute("SELECT annotation_id,number,request_id,question,answer FROM annotation_turns ORDER BY number")
+            self.assertEqual([tuple(r.values()) for r in turns], self.turns)
 
     def test_concurrent_start_imports_once(self):
         ready = threading.Barrier(2)

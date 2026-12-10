@@ -39,6 +39,7 @@ svg:not(.icon-defs) { width: 1.12rem; height: 1.12rem; fill: none; stroke: curre
 .library { width: min(100%, 1440px); padding: 47px clamp(24px, 4.2vw, 78px) 54px; margin: 0 auto; }
 .library-header, .documents-head, .list-controls, .button, .sort, .search, .reader-header, .reader-bar, .reader-tabs, .reader-actions, .preview-actions { display: flex; align-items: center; }
 .library-header { gap: 25px; margin-bottom: 29px; }
+.access-label { color: var(--muted); font-size: .85rem; white-space: nowrap; }
 h1, h2, h3, p { margin: 0; }
 .library-header h1 { font: 650 clamp(2rem, 3.1vw, 3rem)/1.22 var(--serif); letter-spacing: -.035em; }
 .button { flex-shrink: 0; justify-content: center; gap: 8px; border: 1px solid var(--line); border-radius: 7px; padding: 9px 14px; min-height: 38px; width: fit-content; background: #fff; line-height: 1.35; font-size: .87rem; font-weight: 550; }
@@ -99,7 +100,8 @@ progress { max-width: 26%; height: .5rem; accent-color: var(--green); }
 .pdf-caption { padding: 6px 10px; background: #eef1ea; color: #46604b; font-size: .78rem; display: flex; justify-content: space-between; align-items: center; }
 .pdf-caption a, .page-state a { text-decoration: underline; text-underline-offset: 2px; }
 .pdf-paper { position: relative; width: 100%; background: white; box-shadow: 0 1px 6px #1f2d2426; overflow: hidden; }
-.pdf-paper:empty::before { content: attr(data-label); position: absolute; inset: 1rem 0 auto; text-align: center; font-size: .76rem; color: var(--muted); }
+.pdf-paper:empty::before { content: attr(data-label) " · 正在载入"; position: absolute; inset: 1rem 0 auto; text-align: center; font-size: .76rem; color: var(--muted); }
+.pdf-preview { position: absolute; display: block; pointer-events: none; }
 .pdf-tile { display: block; position: absolute; }
 .pdf-text-layer {
   --min-font-size: 1;

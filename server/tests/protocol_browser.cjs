@@ -12,20 +12,18 @@ const project = path.resolve(__dirname, "../..");
 const runtime = path.join(project, ".web-runtime", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
 const python = process.env.PDF2ZH_TEST_PYTHON || (existsSync(runtime) ? runtime : "python");
 const startup = `
-import sys, threading
+import json, sys, threading
 from tempfile import TemporaryDirectory
-from flask import Flask
 from werkzeug.serving import make_server
 sys.path.insert(0, 'tests')
-from postgres_test import isolated_postgres
-from utils.web_library import register_library
+from postgres_test import isolated_postgres, owner_test_app
 with TemporaryDirectory() as tmp, isolated_postgres() as dsn:
-    app = Flask(__name__)
-    library = register_library(app, tmp, dsn=dsn)
+    app, credentials = owner_test_app(tmp, dsn)
+    library = app.extensions["pdf_library"]
     server = make_server('127.0.0.1', 0, app, threaded=True)
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
-    print(server.server_port, flush=True)
+    print(json.dumps({'port': server.server_port, 'credentials': credentials}), flush=True)
     try:
         sys.stdin.read()
     finally:
@@ -35,9 +33,10 @@ with TemporaryDirectory() as tmp, isolated_postgres() as dsn:
         library.close()
 `;
 
-async function check(browser, url, writable, screenshots) {
+async function check(browser, url, writable, screenshots, credentials) {
   const page = await browser.newPage({ viewport: { width: 1170, height: 840 } });
   try {
+    if (credentials) assert.equal((await page.request.post(new URL("/api/login", url).href, { data: credentials })).status(), 200);
     await page.goto(url);
     await page.getByRole("button", { name: "接口设置", exact: true }).first().click();
     const form = page.getByRole("dialog", { name: "接口设置" });
@@ -50,7 +49,7 @@ async function check(browser, url, writable, screenshots) {
     for (const [value, endpoint] of cases) {
       if (writable) {
         await protocol.selectOption(value);
-        const base = new URL("/v1", url).href;
+        const base = new URL("/api/unconfigured-model/v1", url).href;
         await form.getByLabel("API 地址").fill(base + "/" + endpoint);
         await form.getByLabel("模型名称").fill("ui-verification");
         await form.getByLabel("API Key").fill("local-test");
@@ -66,7 +65,7 @@ async function check(browser, url, writable, screenshots) {
       assert.equal(result.accessible, !writable);
       assert.equal(result.protocol, value);
       assert(Number.isInteger(result.elapsed_ms) && result.elapsed_ms >= 0);
-      assert.equal(result.upstream_status, writable ? 404 : 200);
+      assert.equal(result.upstream_status, writable ? 401 : 200);
       await form.getByText(writable ? "不可访问" : "可访问", { exact: true }).waitFor();
       await form.getByText("响应耗时 " + result.elapsed_ms + " ms", { exact: true }).waitFor();
       await form.getByText(new RegExp("HTTP " + result.upstream_status + "$")).waitFor();
@@ -89,13 +88,17 @@ async function main() {
     try {
       const lines = readline.createInterface({ input: server.stdout });
       const { value } = await lines[Symbol.asyncIterator]().next();
-      assert(Number(value) > 0, "Temporary library did not start");
-      await check(browser, "http://127.0.0.1:" + value, true, process.argv[2]);
+      const {port, credentials} = JSON.parse(value);
+      await check(browser, "http://127.0.0.1:" + port, true, process.argv[2], credentials);
     } finally {
       server.stdin.end();
       await exited;
     }
-    if (process.argv[3]) await check(browser, process.argv[3], false, process.argv[2]);
+    if (process.argv[3]) {
+      const username = process.env.PDF2ZH_TEST_OWNER, password = process.env.PDF2ZH_TEST_OWNER_PASSWORD;
+      assert(username && password, "Set PDF2ZH_TEST_OWNER and PDF2ZH_TEST_OWNER_PASSWORD for the configured library.");
+      await check(browser, process.argv[3], false, process.argv[2], {username, password});
+    }
   } finally { await browser.close(); }
 }
 

@@ -18,6 +18,7 @@ SUMMARY_BATCH = 3
 CONTEXT_CHARS = 18_000
 SUMMARY_CHARS = 3_200
 ANSWER_CHARS = 8_000
+PERSONAL_NOTE_CHARS = 10_000
 TURN_FIELDS = 'number,request_id,question,answer'
 
 
@@ -31,6 +32,24 @@ def _text(data, key, label, limit):
             re.search(r'[\x00\ud800-\udfff]', value)):
         raise LibraryError(f'{label}须为 1 至 {limit} 个字符。')
     return value.strip()
+
+
+def _personal_note(data):
+    value = data['personal_note']
+    if not isinstance(value, str) or len(value) > PERSONAL_NOTE_CHARS or re.search(r'[\x00\ud800-\udfff]', value):
+        raise LibraryError(f'个人想法须为不超过 {PERSONAL_NOTE_CHARS} 个字符的文本。')
+    return value if value.strip() else ''
+
+
+def _creation_id(doc_id, data):
+    if 'request_id' not in data:
+        return uuid.uuid4().hex
+    try:
+        request_id = uuid.UUID(str(data['request_id']))
+    except ValueError:
+        raise LibraryError('个人标注缺少有效的保存请求标识。') from None
+    # UUIDv5 keeps save retries distinct from existing UUIDv4 question drafts.
+    return uuid.uuid5(uuid.NAMESPACE_URL, f'pdf-translate:note:{doc_id}:{request_id.hex}').hex
 
 
 def _anchor(data, document, library):
@@ -64,7 +83,8 @@ def _lookup(db, doc_id, annotation_id, *, lock=False):
 
 
 def _public(row, library, document):
-    data = {key: row[key] for key in ('id', 'document_id', 'kind', 'revision', 'page', 'quote', 'created_at', 'updated_at')}
+    data = {key: row[key] for key in ('id', 'document_id', 'kind', 'revision', 'page', 'quote',
+                                      'created_at', 'updated_at', 'personal_note', 'note_version')}
     return dict(data, rects=json.loads(row['rects']), saved=bool(row['saved']),
                 busy=bool(row['lease']) and row['lease_until'] > time.time(),
                 stale=row['revision'] != library.annotation_version(document, row['kind']))
@@ -256,10 +276,24 @@ def register_annotations(web, library):
                 rows = db.execute('SELECT * FROM annotations WHERE document_id=%s AND saved=1 ORDER BY page,created_at,id', (doc_id,))
                 return jsonify(annotations=[_public(r, library, document) for r in rows])
             anchor = _anchor(data, document, library)
-            annotation_id, stamp = uuid.uuid4().hex, now()
-            db.execute('''INSERT INTO annotations(id,document_id,kind,revision,page,quote,rects,created_at,updated_at,expires_at)
-                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''', (annotation_id, doc_id, *anchor, stamp, stamp, time.time() + DRAFT_TTL))
-            return jsonify(annotation=_detail(db, _lookup(db, doc_id, annotation_id), library, document)), 201
+            manual = 'personal_note' in data
+            personal = _personal_note(data) if manual else ''
+            if manual and not personal:
+                raise LibraryError('请先写下个人想法。')
+            annotation_id = _creation_id(doc_id, data) if manual else uuid.uuid4().hex
+            stamp = now()
+            row = db.execute('''INSERT INTO annotations(id,document_id,kind,revision,page,quote,rects,created_at,updated_at,
+                expires_at,saved,personal_note,note_version) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (id) DO NOTHING RETURNING *''',
+                (annotation_id, doc_id, *anchor, stamp, stamp, None if manual else time.time() + DRAFT_TTL,
+                 int(manual), personal, int(manual))).fetchone()
+            if row:
+                return jsonify(annotation=_detail(db, row, library, document)), 201
+            row = _lookup(db, doc_id, annotation_id)
+            if (tuple(row[k] for k in ('kind', 'revision', 'page', 'quote')) != anchor[:4] or
+                    json.loads(row['rects']) != data['rects'] or row['personal_note'] != personal):
+                raise LibraryError('该请求标识已用于其他标注内容。', 409)
+            return jsonify(annotation=_detail(db, row, library, document))
 
     @web.route(item, methods=['GET', 'DELETE'])
     def annotation_item(doc_id, annotation_id):
@@ -273,14 +307,27 @@ def register_annotations(web, library):
 
     @web.post(item + '/save')
     def annotation_save(doc_id, annotation_id):
+        data = options() if request.get_data() else {}
         with library.connect() as db:
             document = library.row(db, doc_id, lock="share")
             row = _lookup(db, doc_id, annotation_id, lock=True)
-            if not row['saved']:
-                if not db.execute('SELECT 1 FROM annotation_turns WHERE annotation_id=%s LIMIT 1', (annotation_id,)).fetchone():
-                    raise LibraryError('请先完成一轮问答，再保存标注。', 409)
-                db.execute('UPDATE annotations SET saved=1,expires_at=NULL,updated_at=%s WHERE id=%s', (now(), annotation_id))
-            return jsonify(annotation=_detail(db, _lookup(db, doc_id, annotation_id), library, document))
+            personal = row['personal_note']
+            if 'personal_note' in data:
+                personal = _personal_note(data)
+                version = data.get('expected_note_version')
+                if type(version) is not int or version < 0:
+                    raise LibraryError('保存个人想法需要已读取的版本号。')
+                if personal != row['personal_note'] and version != row['note_version']:
+                    raise LibraryError('个人想法已在其他窗口修改，请重新读取后核对。', 409)
+            changed = personal != row['personal_note']
+            if changed or not row['saved']:
+                if not personal and not db.execute('SELECT 1 FROM annotation_turns WHERE annotation_id=%s LIMIT 1',
+                                                   (annotation_id,)).fetchone():
+                    raise LibraryError('请写下个人想法或完成一轮问答。要移除这条标注，请选择删除标注。', 409)
+                row = db.execute('''UPDATE annotations SET saved=1,expires_at=NULL,updated_at=%s,
+                    personal_note=%s,note_version=note_version+%s WHERE id=%s RETURNING *''',
+                    (now(), personal, int(changed), annotation_id)).fetchone()
+            return jsonify(annotation=_detail(db, row, library, document))
 
     @web.post(item + '/turns')
     def annotation_ask(doc_id, annotation_id):

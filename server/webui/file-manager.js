@@ -6,8 +6,11 @@ const compareNames = new Intl.Collator("zh-CN", {numeric: true, sensitivity: "ba
 const itemPath = item => "/api/" + (item.kind === "folder" ? "folders/" : "documents/") + item.id;
 const itemParent = item => item.kind === "folder" ? item.parent_id : item.folder_id;
 const itemHref = item => item.kind === "folder" ? folderHash(item.id) : "#doc/" + item.id;
+const needsTranslation = doc => !doc.has_mono && (doc.status === "original" || doc.status === "failed");
 
-export function createFileManager({api, element, icon, control, input, dialog, formDialog, toast, active, labels, meta}) {
+export function createFileManager({api, element, icon, control, input, dialog, formDialog, toast, active, labels, meta,
+  canManage, translateUntranslated, translateFolder}) {
+  const rootName = canManage ? "我的文库" : "论文文库";
   let folders = new Map(), documents = [], counts = new Map();
   let folderId = null, filter = "all", currentHash = "", selected = "", dragged = null;
   let request = 0, snapshot = "", loaded = false, error = "", uploading = false;
@@ -23,10 +26,14 @@ export function createFileManager({api, element, icon, control, input, dialog, f
     return path.reverse();
   }
 
-  function folderName(id) { return folders.get(id)?.name || "我的文库"; }
+  function folderName(id) { return folders.get(id)?.name || rootName; }
+
+  function pendingInFolder() {
+    return documents.filter(doc => doc.folder_id === folderId && needsTranslation(doc)).length;
+  }
 
   function pathName(id) {
-    return ["我的文库", ...ancestors(id).map(folder => folder.name)].join(" / ");
+    return [rootName, ...ancestors(id).map(folder => folder.name)].join(" / ");
   }
 
   // Carry the originating view in the reader's history entry across reloads.
@@ -40,13 +47,13 @@ export function createFileManager({api, element, icon, control, input, dialog, f
   }
 
   function breadcrumbs() {
-    const crumbs = [{id: null, name: "我的文库"}, ...ancestors(folderId)];
+    const crumbs = [{id: null, name: rootName}, ...ancestors(folderId)];
     const parts = [];
     for (const crumb of crumbs) {
       if (parts.length) parts.push(element("span", "crumb-separator", "›"));
       const link = element("a", "crumb", crumb.name);
       link.href = folderHash(crumb.id);
-      link.dataset.dropFolder = crumb.id || "";
+      if (canManage) link.dataset.dropFolder = crumb.id || "";
       if (!crumb.id) link.prepend(icon("library"));
       parts.push(link);
     }
@@ -67,8 +74,6 @@ export function createFileManager({api, element, icon, control, input, dialog, f
     card.setAttribute("role", "listitem");
     card.dataset.kind = item.kind;
     card.dataset.id = item.id;
-    card.draggable = true;
-    if (isFolder) card.dataset.dropFolder = item.id;
     if (selected === item.id) card.classList.add("selected");
     const link = element("a", "file-name", item.name);
     link.href = itemHref(item);
@@ -78,17 +83,22 @@ export function createFileManager({api, element, icon, control, input, dialog, f
     graphic.setAttribute("aria-hidden", "true");
     graphic.append(element("i"));
     if (!isFolder) graphic.append(element("b", "", "PDF"));
-    const action = element("button", "file-actions");
-    action.type = "button";
-    action.title = item.name + "的操作";
-    action.setAttribute("aria-label", action.title);
-    action.append(icon("more"));
-    action.onclick = () => actions(item);
     const info = element("div", "file-info");
     if (isFolder) info.append(element("span", "", (counts.get(item.id) || 0) + " 个项目"));
     else info.append(element("span", "pill " + item.status, labels[item.status] || item.status), element("span", "", item.page_count + " 页"));
     if (!isFolder) info.title = meta(item);
-    card.append(graphic, link, info, action);
+    card.append(graphic, link, info);
+    if (!isFolder && active(item)) {
+      const row = element("div", "file-progress");
+      const bar = element("progress");
+      bar.max = 100;
+      bar.value = item.progress;
+      bar.setAttribute("aria-label", item.name + " 的翻译进度");
+      const percent = element("span", "file-progress-percent", bar.value + "%");
+      percent.setAttribute("aria-hidden", "true");
+      row.append(bar, percent);
+      card.append(row);
+    }
     if (showPath) {
       const location = element("a", "item-path", pathName(itemParent(item)));
       location.href = folderHash(itemParent(item));
@@ -104,6 +114,16 @@ export function createFileManager({api, element, icon, control, input, dialog, f
       if (matchMedia("(pointer: coarse)").matches) location.hash = itemHref(item);
     };
     card.ondblclick = event => { if (!event.target.closest("button,a")) location.hash = itemHref(item); };
+    if (!canManage) return card;
+    const action = element("button", "file-actions");
+    action.type = "button";
+    action.title = item.name + "的操作";
+    action.setAttribute("aria-label", action.title);
+    action.append(icon("more"));
+    action.onclick = () => actions(item);
+    card.append(action);
+    card.draggable = true;
+    if (isFolder) card.dataset.dropFolder = item.id;
     card.oncontextmenu = event => { event.preventDefault(); focusItem(card); actions(item); };
     card.onkeydown = event => {
       if (event.key === "F2") { event.preventDefault(); rename(item); }
@@ -157,10 +177,17 @@ export function createFileManager({api, element, icon, control, input, dialog, f
     if (error) { title = "文库载入失败"; detail = error; }
     else if (query) { title = "未找到匹配项目"; detail = "试试其他文件名或文件夹名。"; }
     else if (globalStatus) { title = filter === "active" ? "暂无翻译中的文档" : "暂无已翻译的文档"; }
-    else if (loaded) { title = folderId ? "这个文件夹是空的" : "文库里还没有文件"; detail = "拖入 PDF 或新建文件夹。"; }
+    else if (loaded) { title = folderId ? "这个文件夹是空的" : "文库里还没有文件"; detail = canManage ? "拖入 PDF 或新建文件夹。" : ""; }
     byId("state-title").textContent = title;
     byId("state-detail").textContent = detail;
-    byId("new-folder").hidden = globalStatus;
+    byId("new-folder").hidden = !canManage || globalStatus;
+    const batch = byId("translate-folder");
+    batch.hidden = !canManage || !folders.has(folderId);
+    if (!batch.hidden) {
+      const pending = pendingInFolder();
+      batch.disabled = Boolean(error) || pending === 0;
+      batch.title = pending ? "翻译当前文件夹中 " + pending + " 份待翻译 PDF" : "当前文件夹没有待翻译的 PDF";
+    }
     document.querySelectorAll("[data-filter]").forEach(button => {
       const current = button.dataset.filter === filter;
       button.classList.toggle("current", current);
@@ -280,11 +307,17 @@ export function createFileManager({api, element, icon, control, input, dialog, f
       if (Number.isFinite(updated)) details.push("更新于 " + new Intl.DateTimeFormat("zh-CN").format(updated));
       body.append(element("p", "item-details", details.filter(Boolean).join(" · ")));
     }
-    for (const [label, handler] of [
+    const choices = [
       [folder ? "打开文件夹" : "打开文档", () => { byId("modal").close(); location.hash = itemHref(item); }],
+    ];
+    if (!folder && needsTranslation(item)) {
+      choices.push(["翻译全文", () => translateUntranslated(item)]);
+    }
+    choices.push(
       ["重命名", () => rename(item)], ["移动到…", () => moveDialog(item)],
       [folder ? "删除文件夹" : "删除文档", () => remove(item)],
-    ]) {
+    );
+    for (const [label, handler] of choices) {
       const button = element("button", label.startsWith("删除") ? "delete" : "", label);
       button.type = "button";
       button.onclick = handler;
@@ -352,15 +385,28 @@ export function createFileManager({api, element, icon, control, input, dialog, f
   }
 
   function bind() {
-    byId("new-folder").onclick = createFolder;
-    byId("upload").onclick = () => byId("file-input").click();
-    byId("file-input").onchange = event => upload(event.target.files, folderId, true);
     byId("search").oninput = byId("sort").onchange = render;
     byId("retry-list").onclick = load;
+    document.querySelector('[data-filter="all"] span').textContent = rootName;
     document.querySelectorAll("[data-filter]").forEach(button => {
       button.onclick = () => { location.hash = button.dataset.filter === "all" ? root : "#collection/" + button.dataset.filter; };
     });
     const area = byId("drop-area");
+    if (!canManage) {
+      area.ondragover = area.ondrop = event => {
+        if (!event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "none";
+      };
+      return;
+    }
+    byId("translate-folder").onclick = () => {
+      const folder = folders.get(folderId), pending = pendingInFolder();
+      if (folder && pending) translateFolder(folder, pending);
+    };
+    byId("new-folder").onclick = createFolder;
+    byId("upload").onclick = () => byId("file-input").click();
+    byId("file-input").onchange = event => upload(event.target.files, folderId, true);
     area.ondragover = area.ondrop = drag;
     area.ondragleave = event => { if (!area.contains(event.relatedTarget)) clearDrop(); };
   }

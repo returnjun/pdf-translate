@@ -1,6 +1,6 @@
 import { PdfReader, minZoom, maxZoom } from "./pdf-reader.js";
+import { PdfResources } from "./pdf-resources.js";
 import { createFileManager } from "./file-manager.js";
-import { createAnnotations } from "./annotations.js";
 
 const byId = id => document.getElementById(id);
 const ns = "http://www.w3.org/2000/svg";
@@ -15,29 +15,27 @@ const modelProtocols = {
   openai_responses: {label: "OpenAI Responses", path: "/responses"},
   anthropic_messages: {label: "Anthropic Messages", path: "/messages"},
 };
-const library = createFileManager({api, element, icon, control, input, dialog, formDialog, toast, active, labels, meta});
+let library, annotations, canManage = false;
+const pdfResources = new PdfResources();
 const reader = { doc: null, mode: "original", layout: "", request: 0, error: "", page: 1, zoom: 1, view: null };
 let annotationNavigation = 0;
-const annotations = createAnnotations({
-  api, element, toast, viewer: byId("viewer"), listButton: byId("annotation-list"),
-  async navigateTo(annotation) {
-    if (!reader.doc || annotation.stale) return;
-    const navigation = ++annotationNavigation;
-    if (reader.mode !== "dual" && reader.mode !== annotation.kind) {
-      reader.mode = annotation.kind;
+async function navigateToAnnotation(annotation) {
+  if (!reader.doc || annotation.stale) return;
+  const navigation = ++annotationNavigation;
+  if (reader.mode !== "dual" && reader.mode !== annotation.kind) {
+    reader.mode = annotation.kind;
+    renderReader();
+  } else if (reader.mode === "dual" && reader.view?.layoutUrl) {
+    const view = reader.view;
+    const [left, top, right, bottom] = await view.crop(annotation.page);
+    if (view !== reader.view || navigation !== annotationNavigation) return;
+    if (!annotation.rects.some(([l, t, r, b]) => l < right && r > left && t < bottom && b > top)) {
+      byId("dual-layout").value = "full";
       renderReader();
-    } else if (reader.mode === "dual" && reader.view?.layoutUrl) {
-      const view = reader.view;
-      const [left, top, right, bottom] = await view.crop(annotation.page);
-      if (view !== reader.view || navigation !== annotationNavigation) return;
-      if (!annotation.rects.some(([l, t, r, b]) => l < right && r > left && t < bottom && b > top)) {
-        byId("dual-layout").value = "full";
-        renderReader();
-      }
     }
-    reader.view?.goToAnnotation(annotation);
-  },
-});
+  }
+  reader.view?.goToAnnotation(annotation);
+}
 let toastTimer, pollTimer, pendingModelProbe, dialogVersion = 0;
 
 function element(tag, className, content) {
@@ -78,6 +76,7 @@ async function api(path, method = "GET", payload) {
   let result;
   try { result = await response.json(); }
   catch { throw new Error("服务未返回有效数据（HTTP " + response.status + "）。"); }
+  if (response.status === 401 && result.code === "login_required") location.replace("/login" + location.hash);
   if (!response.ok || result.error) {
     const error = new Error(result.error || result.message || "请求失败（HTTP " + response.status + "）。");
     error.status = response.status;
@@ -143,7 +142,7 @@ function updateZoomControls(zoom) {
 function renderReader() {
   const doc = reader.doc;
   if (!doc) return;
-  annotations.setDocument(doc);
+  annotations?.setDocument(doc);
   byId("reader-title").textContent = doc.name;
   const status = labels[doc.status] || doc.status;
   byId("reader-meta").textContent = [meta(doc), status].filter(Boolean).join(" · ");
@@ -152,7 +151,7 @@ function renderReader() {
   byId("translate").querySelector("span").textContent = working ? status : doc.status === "completed" ? "重新翻译" : "翻译全文";
   const banner = byId("reader-status");
   banner.classList.toggle("failed", Boolean(reader.error) || doc.status === "failed");
-  banner.hidden = !working && doc.status !== "failed" && !reader.error;
+  banner.hidden = !reader.error && (!canManage || (!working && doc.status !== "failed"));
   byId("job-status").textContent = reader.error ? "状态刷新失败" : status;
   byId("job-detail").textContent = reader.error || doc.error || doc.message || "";
   const progress = byId("job-progress");
@@ -179,8 +178,10 @@ function renderReader() {
   const kind = reader.mode;
   const fileLabel = kind === "dual" ? modeLabels.dual : modeLabels[kind] + " PDF";
   const url = fileUrl(doc.id, kind);
-  byId("open-file").href = url;
-  byId("download-file").href = url + "?download=1";
+  if (canManage) {
+    byId("open-file").href = url;
+    byId("download-file").href = url + "?download=1";
+  }
   byId("download-file").title = "下载" + fileLabel;
   byId("open-file").title = "在新窗口打开" + fileLabel + "，可搜索和选择文档文本";
   byId("open-file").setAttribute("aria-label", byId("open-file").title);
@@ -191,6 +192,7 @@ function renderReader() {
   if (signature !== reader.layout) {
     const position = reader.view?.position() || {page: reader.page, fraction: 0};
     reader.view?.destroy();
+    pdfResources.use(doc);
     reader.layout = signature;
     const sources = (kind === "dual" ? ["original", "mono"] : [kind]).map(type => ({
       kind: type, label: modeLabels[type], revision: type === "original" ? "original" : doc.mono_revision,
@@ -198,14 +200,16 @@ function renderReader() {
     }));
     updateZoomControls(reader.zoom);
     reader.view = new PdfReader(byId("viewer"), {
-      sources, layoutUrl: focus ? docPath(doc.id) + "/reading-layout/" : null,
-      zoom: reader.zoom, position, onZoom: updateZoomControls,
+      sources, resources: pdfResources,
+      layoutUrl: focus ? page => docPath(doc.id) + "/reading-layout/" + page +
+        "?revision=" + encodeURIComponent(doc.mono_revision) : null,
+      zoom: reader.zoom, position, onZoom: updateZoomControls, allowExternalOpen: canManage,
       onPage: page => {
         reader.page = page;
         updatePageControls();
       },
     });
-    annotations.setView(reader.view);
+    annotations?.setView(reader.view);
     reader.view.open();
   }
   document.title = doc.name + " · pdf-translate";
@@ -247,8 +251,8 @@ function switchRoute() {
   byId("shell").classList.toggle("reading", Boolean(id));
   if (byId("modal").open) byId("modal").close();
   reader.doc = null;
-  annotations.setDocument(null);
-  annotations.setView(null);
+  annotations?.setDocument(null);
+  annotations?.setView(null);
   reader.mode = "original";
   reader.page = 1;
   reader.view?.destroy();
@@ -458,23 +462,42 @@ function languageSelect(selected) {
   return select;
 }
 
-function translateDoc() {
-  const doc = reader.doc;
-  if (!doc || active(doc)) return;
-  const source = languageSelect(doc.source_lang || "en");
-  const target = languageSelect(doc.target_lang || "zh-CN");
-  formDialog("翻译全文", "开始翻译", form => {
-    form.append(element("p", "muted", doc.name), control("原文语言", source), control("目标语言", target));
-  }, async () => {
+function translationDialog({title, description, sourceLang = "en", targetLang = "zh-CN"}, submit) {
+  const source = languageSelect(sourceLang);
+  const target = languageSelect(targetLang);
+  formDialog(title, "开始翻译", form => {
+    form.append(element("p", "muted", description), control("原文语言", source), control("目标语言", target));
+  }, () => {
     if (source.value.toLowerCase() === target.value.toLowerCase()) throw new Error("请选择不同的原文语言和目标语言。");
-    const {document: updated} = await api(docPath(doc.id) + "/translate", "POST", {source_lang: source.value, target_lang: target.value});
+    return submit({source_lang: source.value, target_lang: target.value});
+  });
+}
+
+function translateDoc(doc, onlyUntranslated = false) {
+  if (!doc || active(doc)) return;
+  translationDialog({title: "翻译全文", description: doc.name, sourceLang: doc.source_lang || "en",
+    targetLang: doc.target_lang || "zh-CN"}, async options => {
+    if (onlyUntranslated) options.only_untranslated = true;
+    const {document: updated} = await api(docPath(doc.id) + "/translate", "POST", options);
     if (routeId() === doc.id) {
       reader.request++;
       reader.doc = updated;
       reader.error = "";
       renderReader();
+    } else if (!routeId()) {
+      await library.load();
     }
     toast("已提交翻译任务。");
+  });
+}
+
+function translateFolder(folder, count) {
+  translationDialog({
+    title: "全部翻译", description: "将「" + folder.name + "」当前层的 " + count + " 份待翻译 PDF 加入队列。",
+  }, async options => {
+    const {queued_count} = await api("/api/folders/" + encodeURIComponent(folder.id) + "/translate", "POST", options);
+    if (!routeId()) await library.load();
+    toast(queued_count ? "已将 " + queued_count + " 份 PDF 加入队列，可在「翻译中」查看进度。" : "当前文件夹没有待翻译的 PDF。");
   });
 }
 
@@ -490,10 +513,8 @@ function poll() {
   }, 3000);
 }
 
-byId("settings").onclick = byId("reader-settings").onclick = showSettings;
 byId("close-modal").onclick = () => byId("modal").close();
 byId("modal").addEventListener("close", () => { dialogVersion++; });
-byId("translate").onclick = translateDoc;
 byId("prev-page").onclick = () => movePage(reader.page - 1);
 byId("next-page").onclick = () => movePage(reader.page + 1);
 byId("page-number").onchange = event => movePage(event.target.value);
@@ -509,7 +530,56 @@ byId("dual-layout").onchange = renderReader;
 document.querySelectorAll("[data-mode]").forEach(button => {
   button.onclick = () => { reader.mode = button.dataset.mode; renderReader(); };
 });
-library.bind();
-window.addEventListener("hashchange", switchRoute);
-switchRoute();
-poll();
+byId("logout").onclick = async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await api("/api/logout", "POST", {});
+    try { localStorage.setItem("pdf-translate.logout", String(Date.now())); } catch { /* Storage is optional. */ }
+    location.replace("/login");
+  } catch (error) {
+    button.disabled = false;
+    toast(error.message);
+  }
+};
+window.addEventListener("storage", event => {
+  if (event.key === "pdf-translate.logout" && event.newValue) location.replace("/login" + location.hash);
+  if (event.key === "pdf-translate.login" && event.newValue) location.reload();
+});
+window.addEventListener("pageshow", event => { if (event.persisted) location.reload(); });
+window.addEventListener("pagehide", () => {
+  reader.view?.destroy();
+  pdfResources.clear();
+});
+async function startLibrary() {
+  const {role} = await api("/api/session");
+  if (role !== "owner" && role !== "guest") throw new Error("未能确认访问身份，请重新载入。");
+  canManage = role === "owner";
+  library = createFileManager({api, element, icon, control, input, dialog, formDialog, toast, active, labels, meta, canManage,
+    translateUntranslated: doc => translateDoc(doc, true), translateFolder});
+  if (canManage) {
+    const {createAnnotations} = await import("./annotations.js");
+    annotations = createAnnotations({
+      api, element, toast, viewer: byId("viewer"), listButton: byId("annotation-list"), navigateTo: navigateToAnnotation,
+    });
+    byId("settings").onclick = byId("reader-settings").onclick = showSettings;
+    byId("translate").onclick = () => translateDoc(reader.doc);
+  } else {
+    const logout = byId("logout");
+    logout.title = logout.querySelector("span").textContent = "退出访客模式";
+    logout.setAttribute("aria-label", logout.title);
+  }
+  document.querySelectorAll("[data-owner-only]").forEach(node => { node.hidden = !canManage; });
+  document.querySelectorAll("[data-guest-only]").forEach(node => { node.hidden = canManage; });
+  library.bind();
+  window.addEventListener("hashchange", switchRoute);
+  switchRoute();
+  byId("session-state").hidden = true;
+  byId("shell").hidden = false;
+  poll();
+}
+startLibrary().catch(error => {
+  const retry = element("button", "button", "重新载入");
+  retry.onclick = () => location.reload();
+  byId("session-state").replaceChildren(element("p", "", error.message), retry);
+});

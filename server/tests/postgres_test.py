@@ -1,12 +1,25 @@
 """Give each HTTP/browser test an independent schema in its designated test database."""
 import os
+import secrets
 import uuid
 from contextlib import contextmanager
+from pathlib import Path
 from unittest import SkipTest
 
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
+
+
+def owner_test_app(root, dsn):
+    """Run the same login and permission checks as the installed reader."""
+    from server import create_app
+    from utils.web_auth import write_login
+
+    credentials = {"username": "test-owner", "password": secrets.token_urlsafe(24)}
+    path = Path(root) / "login.json"
+    write_login(path, **credentials)
+    return create_app(root, dsn, path), credentials
 
 
 @contextmanager

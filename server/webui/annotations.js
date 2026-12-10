@@ -26,16 +26,21 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
     return node;
   }
 
-  const ask = button("问 AI", "primary annotation-ask", () => {
+  const selectionMenu = element("div", "annotation-selection-menu");
+  selectionMenu.setAttribute("role", "group");
+  selectionMenu.setAttribute("aria-label", "选区操作");
+  function openSelection(mode) {
     const selected = selection;
-    hideAsk();
-    if (selected) leave(() => openThread(selected, selected.anchor));
-  });
-  ask.hidden = true;
-  ask.addEventListener("pointerdown", event => event.preventDefault());
-  const card = panel("annotation-card", "划词问答");
+    hideSelectionMenu();
+    if (selected) leave(() => openThread(selected, selected.anchor, false, mode));
+  }
+  selectionMenu.append(button("问 AI", "primary", () => openSelection("chat")),
+    button("写想法", "quiet", () => openSelection("personal")));
+  selectionMenu.hidden = true;
+  selectionMenu.addEventListener("pointerdown", event => event.preventDefault());
+  const card = panel("annotation-card", "划词标注");
   const index = panel("annotation-index", "本文标注");
-  document.body.append(ask, card, index);
+  document.body.append(selectionMenu, card, index);
   listButton.setAttribute("aria-controls", index.id);
   listButton.setAttribute("aria-expanded", "false");
   listButton.disabled = true;
@@ -194,7 +199,7 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
     index.hidden = !show;
     listButton.setAttribute("aria-expanded", String(show));
     if (show) {
-      hideAsk();
+      hideSelectionMenu();
       refresh();
       index.querySelector("button")?.focus();
     }
@@ -213,12 +218,13 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
     } else if (loading && !saved.length) {
       content.append(element("p", "muted", "正在读取标注…"));
     } else if (!saved.length) {
-      content.append(element("p", "muted", "还没有保存的标注。在 PDF 上选中文字，点击“问 AI”开始。"));
+      content.append(element("p", "muted", "还没有保存的标注。选中 PDF 文字后可以写想法，也可以问 AI。"));
     } else {
       for (const item of saved) {
         const row = button("", "annotation-list-item", () => openThread(item, null, true));
         row.dataset.annotationId = item.id;
         row.append(element("small", "", locationText(item)), element("span", "", item.quote));
+        if (item.personal_note) row.append(element("span", "annotation-list-note", item.personal_note));
         content.append(row);
       }
     }
@@ -226,9 +232,9 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
     schedulePosition();
   }
 
-  function hideAsk() {
+  function hideSelectionMenu() {
     selection = null;
-    ask.hidden = true;
+    selectionMenu.hidden = true;
   }
 
   function closeThread() {
@@ -244,8 +250,24 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
     leave(() => { viewer.focus({preventScroll: true}); });
   }
 
+  function changedNote(active) {
+    return active?.edit && active.edit.text !== active.edit.original;
+  }
+
+  function editNote(active) {
+    const original = active.note.personal_note || "";
+    active.edit = {original, text: original, version: active.note.note_version || 0};
+  }
+
+  function canSave(active) {
+    if (active.busy || active.missing) return false;
+    if (changedNote(active)) return Boolean(active.edit.text.trim() || active.note.turns.length);
+    return !active.note.saved && Boolean(active.note.turns.length);
+  }
+
   function needsSaveChoice() {
-    return thread && !thread.note.saved && (thread.note.id || thread.busy || (thread.input?.value ?? thread.text).trim());
+    return changedNote(thread) || (thread && !thread.note.saved &&
+      (thread.note.id || thread.busy || (thread.input?.value ?? thread.text).trim()));
   }
 
   function leave(next) {
@@ -258,14 +280,16 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
     next();
   }
 
-  function openThread(item, anchor, fromList = false) {
-    hideAsk();
+  function openThread(item, anchor, fromList = false, mode = item.personal_note ? "personal" : "chat") {
+    hideSelectionMenu();
     showList(false);
     if (fromList && !item.stale) navigateTo(item);
     const active = {
       note: {...item, saved: Boolean(item.id), turns: item.turns || []}, endpoint: base(),
       anchor, position: storedPosition(item), text: "", busy: "", loaded: !item.id, error: "", onLeave: null, pending: null, entries: new Map(),
+      mode, edit: null,
     };
+    if (mode === "personal" && !item.id) editNote(active);
     thread = active;
     document.getSelection()?.removeAllRanges();
     markers();
@@ -303,29 +327,89 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
     renderThread();
   }
 
-  function renderThread(focusInput = false) {
-    const active = thread;
-    if (!active) return;
-    const note = active.note;
-    if (active.input) active.text = active.input.value;
-    const previousScroll = active.history?.scrollTop || 0;
-    const header = element("header", "annotation-head");
-    const heading = element("div", "annotation-move-title");
-    heading.tabIndex = 0;
-    heading.setAttribute("role", "group");
-    heading.setAttribute("aria-label", "移动问答窗口");
-    heading.title = "拖动标题栏移动窗口，也可聚焦后按方向键移动";
-    heading.setAttribute("aria-description", heading.title);
-    heading.append(element("small", "annotation-location", locationText(note)), element("h2", "", "划词问答"));
-    const close = button("关闭", "quiet", dismiss);
-    close.setAttribute("aria-label", "关闭问答");
-    header.append(heading, close);
-    const quote = element("blockquote", "annotation-quote", note.quote);
+  function modeButtons(active) {
+    const group = element("div", "annotation-modes");
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", "标注内容");
+    for (const [mode, label] of [["personal", "个人想法"], ["chat", "AI 问答"]]) {
+      const tab = button(label, "quiet", () => {
+        if (active.mode === mode) return;
+        active.mode = mode;
+        if (mode === "personal" && !active.edit && !active.note.personal_note) editNote(active);
+        renderThread(true);
+      });
+      tab.setAttribute("aria-pressed", String(active.mode === mode));
+      tab.disabled = !active.loaded || Boolean(active.busy || active.onLeave || active.confirmDelete);
+      group.append(tab);
+    }
+    return group;
+  }
+
+  function deleteButton(active) {
+    const remove = button("删除标注", "quiet annotation-remove", () => {
+      active.confirmDelete = true;
+      renderThread();
+    });
+    remove.disabled = active.busy === "save" || active.busy === "delete";
+    return remove;
+  }
+
+  function personalView(active) {
+    const section = element("section", "annotation-personal");
+    section.setAttribute("aria-label", "个人想法");
+    if (!active.loaded) return section;
+    const {note, edit} = active;
+    const actions = element("div", "annotation-actions");
+    const confirming = active.onLeave || active.confirmDelete;
+    if (edit && !confirming) {
+      const conflict = Boolean(note.id && edit.version !== note.note_version);
+      if (conflict) {
+        const latest = element("details", "annotation-note-conflict");
+        latest.open = true;
+        latest.append(element("summary", "", "其他窗口保存的最新想法"),
+          element("p", "", note.personal_note || "（已清空）"));
+        section.append(latest);
+      }
+      const editor = element("textarea", "annotation-note-editor");
+      editor.setAttribute("aria-label", "我的想法");
+      editor.placeholder = "写下你对这段文字的理解或疑问…";
+      editor.maxLength = 10000;
+      editor.value = edit.text;
+      editor.disabled = Boolean(active.busy);
+      active.editor = editor;
+      const save = button(conflict ? "保存我的版本" : "保存想法", "primary", () => saveThread(active, conflict));
+      const enableSave = () => { save.disabled = !changedNote(active) || !canSave(active); };
+      enableSave();
+      editor.addEventListener("input", () => { edit.text = editor.value; enableSave(); });
+      section.append(editor);
+      if (note.saved) {
+        actions.append(deleteButton(active));
+        const cancel = button("取消编辑", "quiet", () => {
+          active.edit = null;
+          active.error = "";
+          if (!note.personal_note) active.mode = "chat";
+          renderThread();
+        });
+        cancel.disabled = Boolean(active.busy);
+        actions.append(cancel);
+      }
+      actions.append(save);
+    } else {
+      section.append(element("p", "annotation-note-text", edit?.text ?? note.personal_note ?? ""));
+      if (!confirming) {
+        if (note.saved) actions.append(deleteButton(active));
+        actions.append(button("编辑想法", "", () => { editNote(active); renderThread(true); }));
+      }
+    }
+    if (!confirming) section.append(actions);
+    return section;
+  }
+
+  function chatHistory(active) {
     const history = element("div", "annotation-history");
     history.setAttribute("role", "log");
     history.setAttribute("aria-label", "问答记录");
-    active.history = history;
-    for (const turn of note.turns) {
+    for (const turn of active.note.turns) {
       let entry = active.entries.get(turn.request_id);
       if (!entry) {
         entry = element("div", "annotation-turn");
@@ -340,7 +424,30 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
     if (active.busy === "send" && active.pending) {
       history.append(element("p", "annotation-question", active.pending.question));
     }
-    card.replaceChildren(header, quote, history);
+    return history;
+  }
+
+  function renderThread(focusInput = false) {
+    const active = thread;
+    if (!active) return;
+    const note = active.note;
+    if (active.input) active.text = active.input.value;
+    if (active.history) active.chatScroll = active.history.scrollTop;
+    const header = element("header", "annotation-head");
+    const heading = element("div", "annotation-move-title");
+    heading.tabIndex = 0;
+    heading.setAttribute("role", "group");
+    heading.setAttribute("aria-label", "移动标注窗口");
+    heading.title = "拖动标题栏移动窗口，也可聚焦后按方向键移动";
+    heading.setAttribute("aria-description", heading.title);
+    heading.append(element("small", "annotation-location", locationText(note)), element("h2", "", "划词标注"));
+    const close = button("关闭", "quiet", dismiss);
+    close.setAttribute("aria-label", active.mode === "chat" ? "关闭问答" : "关闭标注");
+    header.append(heading, close);
+    const quote = element("blockquote", "annotation-quote", note.quote);
+    active.editor = null;
+    active.history = active.mode === "chat" ? chatHistory(active) : null;
+    card.replaceChildren(header, quote, modeButtons(active), active.history || personalView(active));
     if (note.stale) card.append(element("p", "annotation-hint", "此标注来自旧译本。可继续查看和追问已保存的摘录。"));
     if (active.error) {
       const error = element("p", "annotation-error", active.error);
@@ -358,21 +465,27 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
     if (active.onLeave || active.confirmDelete) {
       const actions = element("div", "annotation-actions");
       if (active.confirmDelete) {
-        card.append(element("p", "annotation-hint", "删除这条标注及其全部问答？"));
+        card.append(element("p", "annotation-hint", "删除这条标注、个人想法及全部问答？"));
         const remove = button("确认删除", "danger", () => removeThread(active));
         remove.disabled = active.busy === "delete";
         actions.append(remove);
       } else {
-        card.append(element("p", "annotation-hint", "要保留这段问答吗？"));
-        const save = button("保存标注", "primary", () => saveThread(active));
-        save.disabled = Boolean(active.busy) || !note.turns.length;
-        const discard = button("放弃", "", () => removeThread(active));
+        const edited = changedNote(active);
+        card.append(element("p", "annotation-hint", edited ? "要保存这次写下的想法吗？" : "要保留这段问答吗？"));
+        const save = button(edited ? "保存想法" : "保存标注", "primary", () => saveThread(active));
+        save.disabled = !canSave(active) || (edited && note.id && active.edit.version !== note.note_version);
+        const discard = button(note.saved ? "放弃修改" : "放弃", "", () => {
+          if (!note.saved) return removeThread(active);
+          closeThread();
+          active.onLeave();
+        });
         discard.disabled = active.busy === "delete" || active.busy === "save";
         actions.append(save, discard);
       }
-      const stay = button("继续对话", "quiet", () => {
+      const stay = button(active.mode === "personal" || changedNote(active) ? "继续编辑" : "继续对话", "quiet", () => {
         active.onLeave = null;
         active.confirmDelete = false;
+        if (changedNote(active)) active.mode = "personal";
         renderThread(true);
       });
       stay.disabled = active.busy === "save" || active.busy === "delete";
@@ -380,7 +493,7 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
       card.append(actions);
     } else if (!active.loaded) {
       if (!active.busy && !active.missing) card.append(button("重新加载", "", () => readThread(active)));
-    } else {
+    } else if (active.mode === "chat") {
       const form = element("form", "annotation-composer");
       const input = element("textarea");
       input.setAttribute("aria-label", "向 AI 提问");
@@ -409,9 +522,7 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
       form.onsubmit = event => { event.preventDefault(); if (!send.disabled) sendTurn(active); };
       enableSend();
       if (note.saved) {
-        const remove = button("删除标注", "quiet annotation-remove", () => { active.confirmDelete = true; renderThread(); });
-        remove.disabled = active.busy === "save" || active.busy === "delete";
-        actions.append(remove);
+        actions.append(deleteButton(active));
       } else if (note.turns.length) {
         const save = button("保存标注", "", () => saveThread(active));
         save.disabled = Boolean(active.busy);
@@ -424,9 +535,11 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
     card.append(...handles);
     card.hidden = false;
     position();
-    history.scrollTop = active.scrollToEnd ? history.scrollHeight : previousScroll;
-    active.scrollToEnd = false;
-    if (focusInput) active.input?.focus({preventScroll: true});
+    if (active.history) {
+      active.history.scrollTop = active.scrollToEnd ? active.history.scrollHeight : active.chatScroll || 0;
+      active.scrollToEnd = false;
+    }
+    if (focusInput) (active.editor || active.input)?.focus({preventScroll: true});
   }
 
   async function sendTurn(active) {
@@ -482,27 +595,64 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
     }
   }
 
-  async function saveThread(active) {
-    if (active.busy || !active.note.turns.length) return;
+  async function saveThread(active, resolveConflict = false) {
+    if (!canSave(active)) return;
+    const edit = changedNote(active) ? active.edit : null;
+    if (edit && active.note.id && edit.version !== active.note.note_version && !resolveConflict) {
+      active.onLeave = null;
+      active.mode = "personal";
+      renderThread(true);
+      return;
+    }
     active.busy = "save";
     active.error = "";
     renderThread();
     try {
-      const {annotation} = await api(active.endpoint + "/" + active.note.id + "/save", "POST");
-      if (active.draftPosition) storePosition(annotation, active.draftPosition);
+      let annotation;
+      if (!active.note.id) {
+        const {kind, revision, page, quote, rects} = active.note;
+        // Replay the same create after an uncertain response, even if the user has
+        // since edited the text. Any later change goes to the same annotation.
+        active.creation ??= {kind, revision, page, quote, rects, request_id: crypto.randomUUID(), personal_note: edit.text};
+        ({annotation} = await api(active.endpoint, "POST", active.creation));
+        active.note = annotation;
+        if (edit.text !== active.creation.personal_note) {
+          edit.version = 1;
+          annotation = null;
+        }
+        active.creation = null;
+      }
+      if (!annotation) {
+        const body = edit ? {personal_note: edit.text, expected_note_version: resolveConflict ? active.note.note_version : edit.version} : {};
+        ({annotation} = await api(active.endpoint + "/" + active.note.id + "/save", "POST", body));
+      }
+      if (active.draftPosition) {
+        storePosition(annotation, active.draftPosition);
+        active.draftPosition = null;
+      }
       if (thread !== active) return;
       ++refreshVersion;
       loading = false;
       active.note = annotation;
+      active.edit = null;
+      if (active.mode === "personal" && !annotation.personal_note) active.mode = "chat";
       saved = [annotation, ...saved.filter(item => item.id !== annotation.id)];
       markers();
       if (active.onLeave) {
         closeThread();
         active.onLeave();
       }
-      toast("标注已保存。");
+      toast(edit ? "个人想法已保存。" : "标注已保存。");
     } catch (error) {
-      if (thread === active) active.error = error.message;
+      if (thread !== active) return;
+      active.error = error.message;
+      if (error.status && error.status < 500) active.creation = null;
+      if (edit && active.note.id && error.status === 409) {
+        active.onLeave = null;
+        active.mode = "personal";
+        await readThread(active, true);
+      }
+      if (error.status === 404) active.missing = true;
     } finally {
       if (thread === active) {
         active.busy = "";
@@ -548,7 +698,7 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
       index.style.maxHeight = Math.max(60, bottom - top) + "px";
     }
     if (thread) positionAtQuote(card, thread.note, thread.anchor, bounds);
-    if (!ask.hidden && selection) positionAtQuote(ask, selection, selection.anchor, bounds);
+    if (!selectionMenu.hidden && selection) positionAtQuote(selectionMenu, selection, selection.anchor, bounds);
   }
 
   function positionAtQuote(floating, active, fallback, bounds) {
@@ -589,14 +739,14 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
 
   viewer.addEventListener("pdf-selection", event => {
     selection = event.detail;
-    ask.hidden = !selection || !doc;
+    selectionMenu.hidden = !selection || !doc;
     schedulePosition();
   });
   viewer.addEventListener("pdf-annotation", event => {
     annotationClicked = true;
     const {annotation, anchor} = event.detail;
     if (thread && (annotation.id === thread.note.id || annotation.id === "selection-draft")) {
-      thread.input?.focus({preventScroll: true});
+      (thread.editor || thread.input)?.focus({preventScroll: true});
       return;
     }
     leave(() => openThread(annotation, anchor, false));
@@ -607,7 +757,7 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
   let annotationClicked = false;
   function internalClick(event) {
     const path = event.composedPath();
-    return [card, ask, index, listButton].some(item => path.includes(item));
+    return [card, selectionMenu, index, listButton].some(item => path.includes(item));
   }
   document.addEventListener("click", event => {
     annotationClicked = false;
@@ -634,7 +784,7 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
     if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
     if (thread) dismiss();
     else if (!index.hidden) { showList(false); listButton.focus(); }
-    else hideAsk();
+    else hideSelectionMenu();
   });
 
   return {
@@ -648,7 +798,7 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
           api(previous.endpoint + "/" + previous.note.id, "DELETE").catch(() => {});
         }
         closeThread();
-        hideAsk();
+        hideSelectionMenu();
         showList(false);
         saved = [];
         view = null;
@@ -665,7 +815,7 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
     },
     setView(next) {
       view = next;
-      hideAsk();
+      hideSelectionMenu();
       markers();
       schedulePosition();
     },

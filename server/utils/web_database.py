@@ -48,6 +48,9 @@ def initialize(db):
             summary text NOT NULL DEFAULT '', summary_through integer NOT NULL DEFAULT 0,
             lease text, lease_until double precision
         );
+        ALTER TABLE annotations
+            ADD COLUMN IF NOT EXISTS personal_note text NOT NULL DEFAULT '',
+            ADD COLUMN IF NOT EXISTS note_version bigint NOT NULL DEFAULT 0;
         CREATE INDEX IF NOT EXISTS annotation_document ON annotations(document_id,saved,page);
         CREATE INDEX IF NOT EXISTS annotation_expiry ON annotations(expires_at) WHERE saved=0;
         CREATE TABLE IF NOT EXISTS annotation_turns (

@@ -1,6 +1,6 @@
 // Run against a completed, multipage document in a running library:
 // node server/tests/reader_browser.cjs "http://127.0.0.1:8890/#doc/<id>" [screenshot.png]
-// Requires Playwright and Chrome. Set PDF2ZH_TEST_BROWSER to use another Chromium executable.
+// Requires Playwright and Chrome. Set PDF2ZH_TEST_OWNER and PDF2ZH_TEST_OWNER_PASSWORD on an authenticated library.
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 
@@ -10,6 +10,16 @@ assert(docId, "Pass the URL of the document reader");
 const filePath = `/api/documents/${docId}/files/`;
 const layoutPath = `/api/documents/${docId}/reading-layout/`;
 const dpi = 2;
+
+async function signIn(context) {
+  const username = process.env.PDF2ZH_TEST_OWNER;
+  const password = process.env.PDF2ZH_TEST_OWNER_PASSWORD;
+  if (username || password) {
+    assert(username && password, "Provide both test login credentials");
+    const login = await context.request.post(new URL("/api/login", url).href, {data: {username, password}});
+    assert.equal(login.status(), 200);
+  }
+}
 
 // Sample the actual PDF canvas, including layouts that split a page into tiles.
 // A filled, white background is insufficient evidence of rendered document content.
@@ -217,6 +227,7 @@ async function checkMobileComparison(browser) {
     viewport: {width: 390, height: 844}, deviceScaleFactor: density, isMobile: true, hasTouch: true,
   });
   try {
+    await signIn(context);
     const page = await context.newPage();
     await page.goto(url.href);
     await page.locator('[data-mode="dual"]').tap();
@@ -252,16 +263,24 @@ async function run() {
   try {
     const context = await browser.newContext({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
     await context.grantPermissions(["clipboard-read", "clipboard-write"], {origin: url.origin});
+    await signIn(context);
     const meta = await context.request.get(new URL(`/api/documents/${docId}`, url).href);
     assert.equal(meta.status(), 200);
     const { document: doc } = await meta.json();
     assert(doc.page_count >= 6 && doc.has_mono && doc.has_dual, "Choose a translated document with at least six pages");
     const page = await context.newPage();
     const loaded = new Set();
+    const fileOpens = [];
     const errors = [];
     page.on("response", r => {
       const path = new URL(r.url()).pathname;
       if (path.startsWith(filePath) && r.ok()) loaded.add(path.slice(filePath.length));
+    });
+    page.on("request", request => {
+      const path = new URL(request.url()).pathname;
+      if ((path === filePath + "original" || path === filePath + "mono") && !request.headers().range) {
+        fileOpens.push(path.slice(filePath.length));
+      }
     });
     page.on("pageerror", err => errors.push(err.message));
     await page.goto(url.href);
@@ -351,9 +370,17 @@ async function run() {
     assert(!loaded.has("dual"), "Comparison should render the individual PDFs");
     assert.equal(await page.locator("#download-file").getAttribute("href"), filePath + "dual?download=1");
     assert.equal((await context.request.get(new URL(filePath + "dual?download=1", url).href)).status(), 200);
-    assert.deepEqual([...loaded].filter(path => path.includes("/pages/")), [], "The reader fetched raster previews");
+    assert.deepEqual(fileOpens, ["original", "mono"], "Switching views must reuse each loaded PDF");
+    assert([...loaded].filter(path => path.includes("/pages/")).every(path => /^(original|mono)\/pages\/\d+$/.test(path)),
+      "Reading previews must use the same protected single-page routes");
     assert.deepEqual(errors, [], "Uncaught browser errors");
     if (process.argv[3]) await page.screenshot({ path: process.argv[3] });
+    await page.locator("#library-back").click();
+    await page.waitForURL(current => !current.hash.startsWith("#doc/"));
+    await page.goto(url.href);
+    await renderedPage(page, 1, ["original"], 1);
+    assert.deepEqual(fileOpens, ["original", "mono"], "Reopening the same document should reuse its PDF data");
+    assert.deepEqual(errors, [], "Uncaught browser errors when reopening the reader");
     await checkMobileComparison(browser);
   } finally { await browser.close(); }
 }

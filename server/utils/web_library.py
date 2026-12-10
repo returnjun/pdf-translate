@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from flask import Blueprint, Response, jsonify, request, send_file, send_from_directory
+from flask import Blueprint, Response, g, jsonify, request, send_file, send_from_directory
 from psycopg.errors import UniqueViolation
 from pypdf import PdfReader
 from werkzeug.exceptions import HTTPException
@@ -71,6 +71,17 @@ def options():
     if not isinstance(data, dict):
         raise LibraryError("请提供有效的 JSON 对象。")
     return data
+
+
+def translation_languages(data):
+    source = data.get("source_lang", "en")
+    target = data.get("target_lang", "zh-CN")
+    if any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{2,8})*", value)
+           for value in (source, target)):
+        raise LibraryError("请选择有效的源语言和目标语言。")
+    if source.lower() == target.lower():
+        raise LibraryError("源语言和目标语言应当不同。")
+    return source, target
 
 
 def pages(path):
@@ -289,21 +300,42 @@ class Library:
                 db.execute("DELETE FROM documents WHERE id=%s AND deleted=1", (doc_id,))
 
     def queue(self, doc_id, data):
-        langs = [data.get("source_lang", "en"), data.get("target_lang", "zh-CN")]
-        if any(not isinstance(x, str) or not re.fullmatch(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{2,8})*", x) for x in langs):
-            raise LibraryError("请选择有效的源语言和目标语言。")
-        if langs[0].lower() == langs[1].lower():
-            raise LibraryError("源语言和目标语言应当不同。")
+        only_untranslated = data.get("only_untranslated", False)
+        if not isinstance(only_untranslated, bool):
+            raise LibraryError("仅翻译未译文档的参数应为布尔值。")
+        languages = translation_languages(data)
         with self.connect() as db:
-            if self.row(db, doc_id, lock="update")["status"] in ("queued", "running"):
+            document = self.row(db, doc_id, lock="update")
+            if document["status"] in ("queued", "running"):
                 raise LibraryError("该文档已有翻译任务。", 409)
-            if not db.execute("SELECT api_key FROM settings").fetchone()["api_key"]:
-                raise LibraryError("请先在翻译设置中保存网关密钥。")
-            db.execute("""UPDATE documents SET status='queued',message='等待翻译',error='',progress=0,
-                updated_at=%s,source_lang=%s,target_lang=%s WHERE id=%s""", (now(), *langs, doc_id))
-            queued = self.public(self.row(db, doc_id))
+            if only_untranslated and document["result_dir"]:
+                raise LibraryError("该文档已有译本。如需重新翻译，请在阅读器中操作。", 409)
+            queued = self.public(self._queue_documents(db, [doc_id], languages)[0])
         self.wakeup.set()
         return queued
+
+    @staticmethod
+    def _queue_documents(db, document_ids, languages):
+        if not db.execute("SELECT api_key FROM settings").fetchone()["api_key"]:
+            raise LibraryError("请先在翻译设置中保存网关密钥。")
+        return db.execute("""UPDATE documents SET status='queued',message='等待翻译',error='',progress=0,
+            updated_at=%s,source_lang=%s,target_lang=%s WHERE id=ANY(%s) RETURNING *""",
+            (now(), *languages, document_ids)).fetchall()
+
+    def queue_folder(self, folder_id, data):
+        languages = translation_languages(data)
+        with self.connect() as db:
+            self.folder_row(db, folder_id, lock="key_share")
+            # Lock candidates in the same order for concurrent submissions.
+            documents = db.execute("""SELECT id FROM documents
+                WHERE folder_id=%s AND deleted=0 AND status IN ('original','failed')
+                AND coalesce(result_dir,'')='' ORDER BY id FOR UPDATE""", (folder_id,)).fetchall()
+            ids = [document["id"] for document in documents]
+            if ids:
+                self._queue_documents(db, ids, languages)
+        if ids:
+            self.wakeup.set()
+        return ids
 
     def file(self, doc_id, kind, revision=None):
         if kind not in ("original", "mono", "dual"):
@@ -416,7 +448,7 @@ def register_library(app, root=None, dsn=None):
     forwarded = docker_peers(os.environ.get("PDF2ZH_DOCKER_HOST"))
     web = Blueprint("library", __name__)
 
-    @web.before_request
+    @app.before_request
     def local_only():
         try:
             host = urlsplit(request.host_url).hostname
@@ -426,11 +458,14 @@ def register_library(app, root=None, dsn=None):
         except ValueError:
             local = peer = False
         if not local or not peer:
-            raise LibraryError("当前文库仅限本机访问。", 403)
+            return jsonify(error="当前文库仅限本机访问。"), 403
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             origin = request.headers.get("Origin")
-            if (origin and origin.rstrip("/") != request.host_url.rstrip("/")) or request.headers.get("Sec-Fetch-Site") == "cross-site":
-                raise LibraryError("请从本机文库页面执行此操作。", 403)
+            if (origin and origin.rstrip("/") != request.host_url.rstrip("/")) or request.headers.get("Sec-Fetch-Site") in ("same-site", "cross-site"):
+                return jsonify(error="请从本机文库页面执行此操作。"), 403
+
+    @web.before_request
+    def prepare_library():
         if request.endpoint == "library.documents" and request.method == "POST":
             request.max_content_length = MAX_UPLOAD + 1024 * 1024
             if request.content_length and request.content_length > request.max_content_length:
@@ -464,6 +499,8 @@ def register_library(app, root=None, dsn=None):
 
     @web.get("/health")
     def health():
+        with library.connect() as db:
+            db.execute("SELECT 1")
         return jsonify(status="ok")
 
     @web.get("/webui/<path:filename>")
@@ -476,7 +513,7 @@ def register_library(app, root=None, dsn=None):
 
     @web.route("/api/settings", methods=["GET", "PUT"])
     def settings():
-        data = library.settings() if request.method == "GET" else library.save_settings(options())
+        data = library.save_settings(options()) if request.method == "PUT" else library.settings()
         return jsonify(settings=data)
 
     @web.post("/api/settings/verify")
@@ -486,7 +523,7 @@ def register_library(app, root=None, dsn=None):
 
     @web.route("/api/folders", methods=["GET", "POST"])
     def folders():
-        if request.method == "GET":
+        if request.method in ("GET", "HEAD"):
             return jsonify(folders=library.folders())
         return jsonify(folder=library.save_folder(None, options())), 201
 
@@ -497,10 +534,24 @@ def register_library(app, root=None, dsn=None):
         library.delete_folder(folder_id)
         return jsonify(deleted=True)
 
+    @web.post("/api/folders/<folder_id>/translate")
+    def translate_folder(folder_id):
+        ids = library.queue_folder(folder_id, options())
+        return jsonify(document_ids=ids, queued_count=len(ids)), (202 if ids else 200)
+
+    def readable_document(document):
+        if getattr(g, "library_role", None) != "guest":
+            return document
+        # A reader needs the available editions, not translation logs or future
+        # owner-only fields added to the database.
+        fields = ("id", "name", "folder_id", "page_count", "size_bytes", "created_at", "updated_at",
+                  "status", "progress", "has_mono", "has_dual", "mono_revision", "result_source_lang", "result_target_lang")
+        return {field: document[field] for field in fields}
+
     @web.route("/api/documents", methods=["GET", "POST"])
     def documents():
-        if request.method == "GET":
-            return jsonify(documents=library.list(request.args.get("q", "")))
+        if request.method in ("GET", "HEAD"):
+            return jsonify(documents=[readable_document(doc) for doc in library.list(request.args.get("q", ""))])
         file = request.files.get("file")
         if not file:
             raise LibraryError("请选择一个 PDF 文件。")
@@ -513,7 +564,7 @@ def register_library(app, root=None, dsn=None):
         if request.method == "DELETE":
             library.delete(doc_id)
             return jsonify(deleted=True)
-        return jsonify(document=library.get(doc_id))
+        return jsonify(document=readable_document(library.get(doc_id)))
 
     @web.post("/api/documents/<doc_id>/translate")
     def translate(doc_id):
@@ -527,8 +578,16 @@ def register_library(app, root=None, dsn=None):
 
     @web.get("/api/documents/<doc_id>/files/<kind>/pages/<int:number>")
     def page_image(doc_id, kind, number):
+        path, _ = library.file(doc_id, kind, request.args.get("revision"))
+        if request.args.get("preview") == "1":
+            from .reading_layout import page_preview
+
+            try:
+                return Response(page_preview(path, number), mimetype="image/jpeg")
+            except IndexError:
+                raise LibraryError("页码超出文档范围。", 404) from None
         import pymupdf
-        path, _ = library.file(doc_id, kind)
+
         scale = request.args.get("scale", default=1.6, type=float)
         if not math.isfinite(scale) or not 1 <= scale <= 2.5:
             raise LibraryError("页面缩放比例应在 1 到 2.5 之间。")
@@ -558,7 +617,7 @@ def register_library(app, root=None, dsn=None):
         from .reading_layout import paired_page_frame
 
         original, _ = library.file(doc_id, "original")
-        translated, _ = library.file(doc_id, "mono")
+        translated, _ = library.file(doc_id, "mono", request.args.get("revision"))
         try:
             frame = paired_page_frame(original, translated, number)
         except IndexError:
