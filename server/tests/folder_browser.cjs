@@ -46,6 +46,8 @@ async function checkLibrary(baseURL, bytes, credentials, screenshots) {
     page.on("pageerror", error => errors.push(error.message));
     const card = (kind, id) => page.locator(`#file-grid [data-kind="${kind}"][data-id="${id}"]`);
     const dialog = () => page.getByRole("dialog");
+    const atFolder = id => page.locator(`#breadcrumbs [aria-current="page"][href="${id ? "#folder/" + id : "#library"}"]`)
+      .waitFor({ timeout: 4000 });
     const response = (method, route) => page.waitForResponse(r =>
       r.request().method() === method && new URL(r.url()).pathname === route);
     const createFolder = async (name) => {
@@ -104,12 +106,58 @@ async function checkLibrary(baseURL, bytes, credentials, screenshots) {
     assert.equal(persisted.name, "文献检索方法（已整理）.pdf");
     if (screenshots) await page.screenshot({ path: path.join(screenshots, "folder-contents.png") });
 
+    // Arrive from a collection so browser history and the real parent disagree.
+    const childId = await createFolder("精读");
+    const child = card("folder", childId);
+    await page.locator('[data-filter="completed"]').click();
+    await page.waitForURL("**/#collection/completed");
+    await page.goto("/#folder/" + childId);
+    await atFolder(childId);
+    const search = page.locator("#search");
+    await search.fill("ab");
+    await search.press("Backspace");
+    assert.equal(await search.inputValue(), "a");
+    await search.press("Home");
+    await search.press("Delete");
+    assert.equal(await search.inputValue(), "");
+    await page.locator("#new-folder").click();
+    await dialog().getByRole("button", { name: "取消" }).press("Backspace");
+    assert(await dialog().isVisible());
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Control+Backspace");
+    await page.keyboard.press("Shift+Delete");
+    await atFolder(childId);
+
+    await page.keyboard.down("Backspace");
+    await atFolder(folderId);
+    await page.keyboard.down("Backspace");
+    await page.keyboard.up("Backspace");
+    assert.equal(new URL(page.url()).hash, "#folder/" + folderId, "Holding the key must stop after one level");
+    await child.locator(".file-name").click();
+    await atFolder(childId);
+    await page.keyboard.press("Delete");
+    await atFolder(folderId);
+    await erase("folder", childId);
+    await file.locator(".file-name").press("Backspace");
+    await atFolder(null);
+    await page.keyboard.press("Backspace");
+    assert.equal(new URL(page.url()).hash, "#library");
+    await page.locator('[data-filter="active"]').click();
+    await page.waitForURL("**/#collection/active");
+    await page.keyboard.press("Backspace");
+    await atFolder(null);
+    await folder.locator(".file-name").click();
+    await atFolder(folderId);
+
     const opened = response("GET", docPath + "/files/original");
     await file.locator(".file-name").click();
     const pdf = await opened;
     assert.equal(pdf.status(), 200);
     assert.deepEqual(await pdf.body(), bytes);
     await page.locator("#viewer canvas").first().waitFor();
+    await page.locator("#viewer").press("Backspace");
+    await page.keyboard.press("Delete");
+    assert.equal(new URL(page.url()).hash, "#doc/" + doc.id);
     await page.locator("#library-back").click();
     await page.waitForURL("**/#folder/" + folderId);
     const root = page.locator('[data-drop-folder=""]').first();
@@ -124,7 +172,7 @@ async function checkLibrary(baseURL, bytes, credentials, screenshots) {
     assert.deepEqual((await (await page.request.get("/api/folders")).json()).folders, []);
     assert.deepEqual((await (await page.request.get("/api/documents")).json()).documents, []);
     assert.deepEqual(errors, []);
-    console.log("Passed: create folders, upload PDF, drag into folder, F2 rename, persist through refresh, read original bytes, return to folder, drag to root, delete empty folders and document.");
+    console.log("Passed: parent navigation, keyboard guards, create folders, upload, drag, F2 rename, refresh, read original PDF and confirm deletion.");
   } finally {
     await browser.close();
   }

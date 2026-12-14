@@ -240,6 +240,21 @@ export function createFileManager({api, element, icon, control, input, dialog, f
     load();
   }
 
+  function handleParentShortcut(event) {
+    if (event.key !== "Backspace" && event.key !== "Delete") return;
+    if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (byId("library").hidden || byId("modal").open || dragged) return;
+    if (event.target.isContentEditable || event.target.closest("input, textarea, select")) return;
+    // On a focused card, Delete belongs to the existing file action.
+    if (event.key === "Delete" && event.target.closest(".file-card")) return;
+
+    event.preventDefault();
+    if (event.repeat) return;
+    const folder = folders.get(folderId);
+    if (folder) location.hash = folderHash(folder.parent_id);
+    else if (filter !== "all") location.hash = root;
+  }
+
   function createFolder() {
     const parent = folderId;
     const name = input("text", "", "文件夹名称");
@@ -385,6 +400,7 @@ export function createFileManager({api, element, icon, control, input, dialog, f
   }
 
   function bind() {
+    document.addEventListener("keydown", handleParentShortcut);
     byId("search").oninput = byId("sort").onchange = render;
     byId("retry-list").onclick = load;
     document.querySelector('[data-filter="all"] span').textContent = rootName;

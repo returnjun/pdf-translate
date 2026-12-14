@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>登录文库 · pdf-translate</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/webui/login.css">
+  <script src="/webui/login.js" defer></script>
+</head>
+<body>
+  <main>
+    <div class="brand"><img src="/favicon.svg" width="34" height="34" alt="">pdf-translate</div>
+    <h1>登录文库</h1>
+    <form id="login-form" method="post" action="/api/login">
+      <label for="username">账号</label>
+      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+      <label for="password">密码</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <p id="error" role="alert" hidden></p>
+      <button type="submit">登录</button>
+      <button type="button" class="guest" id="guest">以访客身份浏览</button>
+    </form>
+  </main>
+</body>
+</html>
