@@ -29,6 +29,7 @@ GUEST_READ_ENDPOINTS = {
 GUEST_READER_ASSETS = {
     "favicon.svg", "app.css", "library.css", "annotations.css", "annotation-layer.css",
     "app.js", "file-manager.js", "pdf-reader.js", "pdf-resources.js",
+    "reading-store.js", "annotation-center.css", "paper-analysis.css",
 }
 
 

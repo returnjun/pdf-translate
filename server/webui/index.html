@@ -10,13 +10,22 @@
   <link rel="stylesheet" href="/webui/library.css">
   <link rel="stylesheet" href="/webui/annotation-layer.css">
   <link rel="stylesheet" href="/webui/annotations.css">
+  <link rel="stylesheet" href="/webui/annotation-center.css">
+  <link rel="stylesheet" href="/webui/paper-analysis.css">
   <script type="module" src="/webui/app.js"></script>
 </head>
 <body>
   <svg class="icon-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <defs>
       <symbol id="i-library" viewBox="0 0 24 24"><path d="M3 4h4v16H3z M10 4h4v16h-4z M16 6l3-1 4 14-3 1z"/></symbol>
+      <symbol id="i-compare" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM3 9h18M12 4v16M6 13h3m6 0h3M6 16h2m7 0h2"/></symbol>
       <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6"/><path d="M12 7v5l3.3 2"/></symbol>
+      <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 4v5h5M3.6 9A9 9 0 1 1 4 16M12 7v5l3 2"/></symbol>
+      <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 3 2.9 5.9 6.5 1-4.7 4.6 1.1 6.5-5.8-3.1L6.2 21l1.1-6.5-4.7-4.6 6.5-1z"/></symbol>
+      <symbol id="i-notes" viewBox="0 0 24 24"><path d="M5 3h14v13l-5 5H5zM14 21v-5h5M9 8h6M9 12h4"/></symbol>
+      <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z"/></symbol>
+      <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14"/></symbol>
+      <symbol id="i-finished" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
       <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7"/></symbol>
       <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h7m5 0h4M4 17h3m5 0h8"/><circle cx="13.5" cy="7" r="2.5"/><circle cx="9.5" cy="17" r="2.5"/></symbol>
       <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
@@ -39,6 +48,12 @@
       <a class="brand" href="#library" aria-label="pdf-translate，返回 PDF 文库"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>pdf-translate</span></a>
       <nav class="nav-list" aria-label="文档筛选">
         <button type="button" class="nav-item current" data-filter="all" aria-current="page"><svg><use href="#i-library"/></svg><span>我的文库</span></button>
+        <button type="button" class="nav-item" data-filter="recent"><svg><use href="#i-history"/></svg><span>最近阅读</span></button>
+        <button type="button" class="nav-item" data-filter="favorites" data-owner-only><svg><use href="#i-star"/></svg><span>我的收藏</span></button>
+        <button type="button" class="nav-item" data-filter="annotations" data-owner-only><svg><use href="#i-notes"/></svg><span>我的标注</span></button>
+        <button type="button" class="nav-item" data-filter="unread" data-owner-only><svg><use href="#i-bookmark"/></svg><span>待读</span></button>
+        <button type="button" class="nav-item" data-filter="reading" data-owner-only><svg><use href="#i-book"/></svg><span>在读</span></button>
+        <button type="button" class="nav-item" data-filter="read" data-owner-only><svg><use href="#i-finished"/></svg><span>已读</span></button>
         <button type="button" class="nav-item" data-filter="active"><svg><use href="#i-clock"/></svg><span>翻译中</span></button>
         <button type="button" class="nav-item" data-filter="completed"><svg><use href="#i-check"/></svg><span>已翻译</span></button>
       </nav>
@@ -51,11 +66,13 @@
       <header class="library-header"><h1>PDF 文库</h1>
         <span class="access-label" data-guest-only hidden>访客 · 只读</span>
         <div class="library-buttons" data-owner-only>
+          <button type="button" class="button" id="compare-papers"><svg aria-hidden="true"><use href="#i-compare"/></svg>多论文对比</button>
           <button type="button" class="button" id="translate-folder" hidden><svg aria-hidden="true"><use href="#i-translate"/></svg>全部翻译</button>
           <button type="button" class="button" id="new-folder"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7V5h6l2 2h10v13H3z M12 10v6m-3-3h6"/></svg>新建文件夹</button>
           <button type="button" class="button primary" id="upload"><svg><use href="#i-upload"/></svg>上传 PDF</button>
         </div>
       </header>
+      <section id="annotation-center" aria-label="我的标注" hidden></section>
       <input type="file" id="file-input" accept="application/pdf,.pdf" multiple hidden>
       <section class="documents" id="drop-area" aria-label="文件管理">
         <div class="documents-head">
@@ -65,6 +82,7 @@
             <label class="sort" title="排序"><svg><use href="#i-sort"/></svg><select id="sort" aria-label="文件排序"><option value="recent">最近更新</option><option value="name">名称排序</option></select></label>
           </div>
         </div>
+        <a id="continue-reading" class="continue-reading" hidden></a>
         <div class="desktop-surface">
           <div id="file-grid" class="file-grid" role="list" aria-label="文件和文件夹"></div>
           <div class="list-state" id="list-state" role="status"><span class="empty-file"><svg><use href="#i-library"/></svg></span><strong id="state-title">正在载入文库…</strong><p id="state-detail"></p><button class="button small" id="retry-list" hidden>重新载入</button></div>
@@ -79,6 +97,7 @@
         <div class="reader-identity"><h1 id="reader-title">文档阅读</h1><p id="reader-meta"></p></div>
         <span class="access-label" data-guest-only hidden>访客 · 只读</span>
         <div class="reader-actions" data-owner-only>
+          <button type="button" class="button" id="read-paper" disabled title="AI 论文精读"><svg aria-hidden="true"><use href="#i-book"/></svg>AI 精读</button>
           <button type="button" class="button" id="annotation-list" aria-label="标注" title="查看本文档的想法和问答" disabled>标注</button>
           <button class="button" id="reader-settings" aria-label="接口设置" title="接口设置"><svg><use href="#i-settings"/></svg></button>
           <button class="button primary" id="translate"><svg><use href="#i-translate"/></svg><span>翻译全文</span></button>

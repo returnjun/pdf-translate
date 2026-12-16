@@ -251,7 +251,7 @@ export class PdfReader {
     return {
       page: index + 1,
       fraction: Math.max(0, Math.min(1, (top - rect.top) / rect.height)),
-      horizontal: this.viewer.scrollLeft / (this.horizontalRange() || 1),
+      horizontal: Math.max(0, Math.min(1, this.viewer.scrollLeft / (this.horizontalRange() || 1))),
     };
   }
 
@@ -261,21 +261,22 @@ export class PdfReader {
     page = Math.min(this.rows.length, Math.max(1, page));
     const rect = this.rows[page - 1].row.getBoundingClientRect();
     const top = this.viewer.getBoundingClientRect().top;
-    const inset = fraction ? 0 : parseFloat(getComputedStyle(this.viewer).paddingTop);
+    // Match the one-pixel sampling point in position() across repeated restores.
+    const inset = fraction ? 1 : parseFloat(getComputedStyle(this.viewer).paddingTop);
     this.viewer.scrollTop += rect.top - top + fraction * rect.height - inset;
     this.onPage(page);
     this.schedule();
   }
 
-  goToAnnotation(annotation) {
-    this.pendingAnnotation = annotation;
+  goToAnnotation(annotation, focusMark) {
+    this.pendingAnnotation = {annotation, focusMark};
     this.goTo(annotation.page);
     this.revealPendingAnnotation();
   }
 
   revealPendingAnnotation() {
-    const note = this.pendingAnnotation;
-    if (!note) return;
+    if (!this.pendingAnnotation) return;
+    const {annotation: note, focusMark} = this.pendingAnnotation;
     const cell = this.rows[note.page - 1]?.cells.find(item => item.source.kind === note.kind);
     const bounds = this.nearby.get(cell)?.bounds;
     if (!bounds || cell.source.revision !== note.revision) return;
@@ -291,6 +292,10 @@ export class PdfReader {
       left: x < box.left || x > box.right ? x - (box.left + box.right) / 2 : 0,
       top: y - (box.top + (box.bottom - box.top) * 0.30),
     });
+    if (focusMark) {
+      const selector = '.pdf-annotation-mark[data-annotation-id="' + CSS.escape(note.id) + '"]';
+      cell.paper.querySelector(selector)?.focus({preventScroll: true});
+    }
   }
 
   restorePosition({page, fraction, horizontal = 0}) {
@@ -516,7 +521,7 @@ export class PdfReader {
 
   refresh() {
     this.bookmark = this.position();
-    this.onPage(this.bookmark.page);
+    this.onPage(this.bookmark.page, this.bookmark);
     const box = this.viewportBox();
     const visual = window.visualViewport;
     const pinch = visual?.scale || 1;

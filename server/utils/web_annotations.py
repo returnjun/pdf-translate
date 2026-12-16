@@ -1,4 +1,4 @@
-"""Private, document-scoped PDF selections and their durable conversations."""
+"""Private PDF selections, saved annotation search and durable conversations."""
 
 import json
 import re
@@ -39,6 +39,25 @@ def _personal_note(data):
     if not isinstance(value, str) or len(value) > PERSONAL_NOTE_CHARS or re.search(r'[\x00\ud800-\udfff]', value):
         raise LibraryError(f'个人想法须为不超过 {PERSONAL_NOTE_CHARS} 个字符的文本。')
     return value if value.strip() else ''
+
+
+def _tag(value):
+    if (not isinstance(value, str) or not 1 <= len(value.strip()) <= 32
+            or re.search(r'[，,\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]', value)):
+        raise LibraryError('每个标签须为 1 至 32 个字符，不能包含逗号、换行或控制字符。')
+    return value.strip()
+
+
+def _tags(values):
+    if not isinstance(values, list):
+        raise LibraryError('请提供标签列表和修改前的标签列表。')
+    tags = {}
+    for value in values:
+        label = _tag(value)
+        tags.setdefault(label.lower(), label)
+        if len(tags) > 12:
+            raise LibraryError('每条标注最多添加 12 个标签。')
+    return list(tags.values())
 
 
 def _creation_id(doc_id, data):
@@ -84,7 +103,7 @@ def _lookup(db, doc_id, annotation_id, *, lock=False):
 
 def _public(row, library, document):
     data = {key: row[key] for key in ('id', 'document_id', 'kind', 'revision', 'page', 'quote',
-                                      'created_at', 'updated_at', 'personal_note', 'note_version')}
+                                      'created_at', 'updated_at', 'personal_note', 'note_version', 'tags')}
     return dict(data, rects=json.loads(row['rects']), saved=bool(row['saved']),
                 busy=bool(row['lease']) and row['lease_until'] > time.time(),
                 stale=row['revision'] != library.annotation_version(document, row['kind']))
@@ -94,6 +113,133 @@ def _detail(db, row, library, document):
     data = _public(row, library, document)
     turns = db.execute(f'SELECT {TURN_FIELDS} FROM annotation_turns WHERE annotation_id=%s ORDER BY number', (row['id'],))
     return dict(data, turns=[dict(t) for t in turns], summary_through=row['summary_through'])
+
+
+def _turn_excerpt(row, query):
+    for text in (row['question'], row['answer']):
+        if not text:
+            continue
+        hit = text.lower().find(query.lower())
+        if hit >= 0:
+            start = max(0, hit - 48)
+            end = max(start + 180, hit + len(query) + 48)
+            return ('…' if start else '') + text[start:end] + ('…' if end < len(text) else '')
+    return ''
+
+
+def _filter_params(data):
+    query = data.get('q', '')
+    kind = data.get('type', 'all')
+    if (not isinstance(query, str) or len(query) > 500 or re.search(r'[\x00\ud800-\udfff]', query)
+            or kind not in ('all', 'note', 'chat')):
+        raise LibraryError('请使用有效的标注类型和不超过 500 个字符的关键词。')
+    doc_id = data.get('document_id', '')
+    if ('document_id' in data and (not isinstance(doc_id, str) or not doc_id.strip()
+                                   or len(doc_id) > 255 or re.search(r'[\x00\ud800-\udfff]', doc_id))):
+        raise LibraryError('文档标识无效。')
+    tag = _tag(data['tag']) if 'tag' in data else ''
+    if 'untagged' in data and (data['untagged'] != '1' or tag):
+        raise LibraryError('请选择标签或未分类。')
+    return dict(q=query.strip(), type=kind, document_id=doc_id, tag=tag, untagged='untagged' in data, ids=None)
+
+
+# A single definition of saved, visible and matching annotations keeps filtered
+# downloads in sync with search. Only the list endpoint applies pagination.
+_SAVED_MATCHES = '''
+    WITH matches AS (
+        SELECT a.id, a.updated_at, t.turn_count, t.match_number
+        FROM annotations a JOIN documents d ON d.id=a.document_id
+        CROSS JOIN LATERAL (
+            SELECT count(*) AS turn_count, max(number) FILTER (WHERE %(q)s=''
+                OR strpos(lower(question),lower(%(q)s))>0
+                OR strpos(lower(answer),lower(%(q)s))>0) AS match_number
+            FROM annotation_turns WHERE annotation_id=a.id
+        ) t
+        WHERE d.deleted=0 AND a.saved=1
+            AND (%(ids)s::text[] IS NULL OR a.id=ANY(%(ids)s::text[]))
+            AND (%(document_id)s='' OR a.document_id=%(document_id)s)
+            AND (NOT %(untagged)s OR cardinality(a.tags)=0)
+            AND (%(tag)s='' OR EXISTS (SELECT 1 FROM unnest(a.tags) label WHERE lower(label)=lower(%(tag)s)))
+            AND (%(type)s<>'note' OR a.personal_note<>'')
+            AND (%(type)s<>'chat' OR t.turn_count>0)
+            AND (%(q)s='' OR t.match_number IS NOT NULL
+                OR strpos(lower(d.name),lower(%(q)s))>0
+                OR strpos(lower(a.quote),lower(%(q)s))>0
+                OR strpos(lower(a.personal_note),lower(%(q)s))>0
+                OR EXISTS (SELECT 1 FROM unnest(a.tags) label WHERE strpos(lower(label),lower(%(q)s))>0))
+    )
+'''
+
+
+def _search_saved(library):
+    params = _filter_params(request.args)
+    try:
+        limit = int(request.args.get('limit', '30'))
+        offset = int(request.args.get('offset', '0'))
+        if not 1 <= limit <= 100 or not 0 <= offset <= 2_147_483_647:
+            raise ValueError
+    except ValueError:
+        raise LibraryError('标注分页参数无效。') from None
+
+    # Count and paginate the same snapshot, including out-of-range pages.
+    # Fetch the full anchor and a single matching turn only for visible results.
+    with library.connect() as db:
+        rows = db.execute(_SAVED_MATCHES + '''
+            SELECT stats.total, a.*, d.name AS document_name, d.result_dir, m.turn_count, t.question, t.answer
+            FROM (SELECT count(*) AS total FROM matches) stats
+            LEFT JOIN (SELECT * FROM matches ORDER BY updated_at DESC,id LIMIT %(limit)s OFFSET %(offset)s) m ON true
+            LEFT JOIN annotations a ON a.id=m.id
+            LEFT JOIN documents d ON d.id=a.document_id
+            LEFT JOIN annotation_turns t ON t.annotation_id=m.id AND t.number=m.match_number
+            ORDER BY m.updated_at DESC,m.id
+        ''', dict(params, limit=limit, offset=offset)).fetchall()
+    results = [
+        dict(_public(row, library, row), document_name=row['document_name'],
+             turn_count=row['turn_count'], match_text=_turn_excerpt(row, params['q']))
+        for row in rows if row['id'] is not None
+    ]
+    return jsonify(annotations=results, total=rows[0]['total'])
+
+
+def _export_saved(library, data):
+    from .annotation_markdown import markdown_response
+
+    if data.keys() == {'ids'}:
+        ids = data['ids']
+        if (not isinstance(ids, list) or not ids or any(
+                not isinstance(i, str) or not i.strip() or len(i) > 255 or re.search(r'[\x00\ud800-\udfff]', i)
+                for i in ids)):
+            raise LibraryError('请选择要导出的标注。')
+        params = dict(_filter_params({}), ids=list(dict.fromkeys(ids)))
+    elif data.keys() == {'filters'}:
+        filters = data['filters']
+        if not isinstance(filters, dict) or filters.keys() - {'q', 'type', 'document_id', 'tag', 'untagged'}:
+            raise LibraryError('请提供有效的导出筛选条件。')
+        params = _filter_params(filters)
+    else:
+        raise LibraryError('请指定选中的标注或导出筛选条件。')
+
+    # A single statement snapshots the selection and all its saved turns. Never
+    # use summaries here: older turns are still available in annotation_turns.
+    with library.connect() as db:
+        items = db.execute(_SAVED_MATCHES + '''
+            SELECT a.id, a.document_id, d.name AS document_name, a.kind, a.page, a.quote,
+                   a.personal_note, a.tags, a.revision, d.result_dir,
+                   coalesce(json_agg(json_build_object('number',t.number,'question',t.question,'answer',t.answer)
+                           ORDER BY t.number) FILTER (WHERE t.number IS NOT NULL), '[]'::json) AS turns
+            FROM matches m JOIN annotations a ON a.id=m.id JOIN documents d ON d.id=a.document_id
+            LEFT JOIN annotation_turns t ON t.annotation_id=m.id
+            GROUP BY a.id,d.id
+            ORDER BY d.name,d.id,a.page,a.created_at,a.id
+        ''', params).fetchall()
+    if params['ids'] and len(items) != len(params['ids']):
+        raise LibraryError('部分标注已不存在或未保存，请刷新后重新选择。', 409)
+    if not items:
+        raise LibraryError('当前筛选条件下没有可导出的标注。', 409)
+    for item in items:
+        item['stale'] = item.pop('revision') != library.annotation_version(item, item['kind'])
+        del item['result_dir']
+    return markdown_response(items)
 
 
 _DIGITS = dict(zip('零一二三四五六七八九', range(10)), 〇=0, 两=2)
@@ -260,6 +406,38 @@ def register_annotations(web, library):
     collection = '/api/documents/<doc_id>/annotations'
     item = collection + '/<annotation_id>'
 
+    @web.get('/api/annotations')
+    def saved_annotations():
+        return _search_saved(library)
+
+    @web.get('/api/annotations/filters')
+    def saved_filters():
+        documents, tags = {}, {}
+        with library.connect() as db:
+            rows = db.execute('''
+                WITH RECURSIVE paths(id, folder_path) AS (
+                    SELECT id,'我的文库 / ' || name FROM folders WHERE parent_id IS NULL
+                    UNION ALL
+                    SELECT f.id,p.folder_path || ' / ' || f.name
+                    FROM folders f JOIN paths p ON p.id=f.parent_id
+                )
+                SELECT DISTINCT d.id,d.name,coalesce(p.folder_path,'我的文库') AS folder_path,t.label
+                FROM annotations a JOIN documents d ON d.id=a.document_id
+                LEFT JOIN paths p ON p.id=d.folder_id
+                LEFT JOIN LATERAL unnest(a.tags) AS t(label) ON true
+                WHERE a.saved=1 AND d.deleted=0 ORDER BY d.name,folder_path,d.id,t.label
+            ''')
+            for row in rows:
+                documents.setdefault(row['id'], dict(id=row['id'], name=row['name'], folder_path=row['folder_path']))
+                if row['label']:
+                    tags.setdefault(row['label'].lower(), row['label'])
+        return jsonify(documents=list(documents.values()), tags=sorted(tags.values(), key=str.lower))
+
+    @web.post('/api/annotations/export')
+    def export_annotations():
+        request.max_content_length = 4 * 1024 * 1024
+        return _export_saved(library, options())
+
     @web.before_request
     def annotation_request():
         if request.endpoint and request.endpoint.startswith('library.annotation_'):
@@ -332,3 +510,23 @@ def register_annotations(web, library):
     @web.post(item + '/turns')
     def annotation_ask(doc_id, annotation_id):
         return jsonify(annotation=_ask(library, doc_id, annotation_id, options()))
+
+    @web.put(item + '/tags')
+    def annotation_tags(doc_id, annotation_id):
+        data = options()
+        if data.keys() != {'tags', 'expected_tags'}:
+            raise LibraryError('请提供标签列表和修改前的标签列表。')
+        tags = _tags(data['tags'])
+        expected = _tags(data['expected_tags'])
+        with library.connect() as db:
+            document = library.row(db, doc_id, lock='share')
+            row = _lookup(db, doc_id, annotation_id, lock=True)
+            if not row['saved']:
+                raise LibraryError('请先保存标注。', 409)
+            if tags != row['tags']:
+                if expected != row['tags']:
+                    return jsonify(error='标签已在其他窗口修改，请核对后再保存。',
+                                   annotation=_detail(db, row, library, document)), 409
+                row = db.execute('''UPDATE annotations SET tags=%s,updated_at=%s
+                    WHERE id=%s RETURNING *''', (tags, now(), annotation_id)).fetchone()
+            return jsonify(annotation=_detail(db, row, library, document))

@@ -27,6 +27,10 @@ SERVER = Path(__file__).resolve().parents[1]
 DEFAULT_URL = "http://127.0.0.1:8899/v1"
 DEFAULT_MODEL = "deepseek-flash"
 MAX_UPLOAD = 128 * 1024 * 1024
+DOCUMENTS_WITH_READING = """
+    SELECT d.*, to_jsonb(r) - 'document_id' AS reading
+    FROM documents d LEFT JOIN document_reading r ON r.document_id=d.id
+    WHERE d.deleted=0"""
 
 
 def docker_peers(host):
@@ -71,6 +75,25 @@ def options():
     if not isinstance(data, dict):
         raise LibraryError("请提供有效的 JSON 对象。")
     return data
+
+
+def reading_position(position, document):
+    fields = {"page", "fraction", "zoom", "mode", "layout"}
+    if (not isinstance(position, dict) or not fields <= position.keys() <= fields | {"horizontal"}):
+        raise LibraryError("请提供完整的阅读位置。")
+    page = position["page"]
+    if type(page) is not int or not 1 <= page <= document["page_count"]:
+        raise LibraryError("页码超出文档范围。")
+    fraction, horizontal, zoom = position["fraction"], position.get("horizontal", 0), position["zoom"]
+    if (any(type(n) not in (int, float) for n in (fraction, horizontal, zoom))
+            or not 0 <= fraction <= 1 or not 0 <= horizontal <= 1 or not 0.25 <= zoom <= 8):
+        raise LibraryError("页内位置或缩放比例无效。")
+    mode, layout = position["mode"], position["layout"]
+    if mode not in ("original", "mono", "dual") or layout not in ("focus", "full"):
+        raise LibraryError("阅读方式或版面无效。")
+    if mode != "original" and not document["result_dir"]:
+        raise LibraryError("该文档尚无译本。", 409)
+    return page, fraction, horizontal, zoom, mode, layout
 
 
 def translation_languages(data):
@@ -168,22 +191,42 @@ class Library:
         return dict(data, has_mono=available, has_dual=available, mono_revision=revision)
 
     @staticmethod
-    def row(db, doc_id, *, lock=None):
-        clause = {None: "", "share": " FOR SHARE", "update": " FOR UPDATE"}[lock]
-        record = db.execute("SELECT * FROM documents WHERE id=%s AND deleted=0" + clause, (doc_id,)).fetchone()
+    def row(db, doc_id, *, lock=None, include_reading=False):
+        query = DOCUMENTS_WITH_READING if include_reading else "SELECT d.* FROM documents d WHERE d.deleted=0"
+        clause = {None: "", "share": " FOR SHARE OF d", "update": " FOR UPDATE OF d"}[lock]
+        record = db.execute(query + " AND d.id=%s" + clause, (doc_id,)).fetchone()
         if record is None:
             raise LibraryError("文档不存在或已删除。", 404)
         return record
 
     def get(self, doc_id):
         with self.connect() as db:
-            return self.public(self.row(db, doc_id))
+            return self.public(self.row(db, doc_id, include_reading=True))
 
     def list(self, query):
         with self.connect() as db:
-            rows = db.execute("""SELECT * FROM documents WHERE deleted=0
-                AND strpos(lower(name COLLATE "C"),lower(%s COLLATE "C")) > 0 ORDER BY created_at DESC,id""", (query,))
+            rows = db.execute(DOCUMENTS_WITH_READING + """
+                AND strpos(lower(d.name COLLATE "C"),lower(%s COLLATE "C")) > 0 ORDER BY d.created_at DESC,d.id""", (query,))
             return [self.public(row) for row in rows]
+
+    def update_reading(self, doc_id, data):
+        # Position autosaves may race an explicit star or status change. Each
+        # operation only writes its own fields, never the translation queue.
+        with self.connect() as db:
+            document = self.row(db, doc_id, lock="share")
+            if data.keys() == {"favorite"} and type(data["favorite"]) is bool:
+                update, values = "favorite=%s", (data["favorite"],)
+            elif data.keys() == {"status"} and data["status"] in ("unread", "reading", "read"):
+                update, values = "status=%s", (data["status"],)
+            elif data.keys() == {"position"}:
+                values = reading_position(data["position"], document)
+                update = """page=%s,fraction=%s,horizontal=%s,zoom=%s,mode=%s,layout=%s,
+                    last_read_at=clock_timestamp(),status=CASE WHEN status='unread' THEN 'reading' ELSE status END"""
+            else:
+                raise LibraryError("请单独提交有效的收藏、阅读状态或阅读位置。")
+            db.execute("INSERT INTO document_reading(document_id) VALUES(%s) ON CONFLICT DO NOTHING", (doc_id,))
+            return db.execute(f"""UPDATE document_reading r SET {update} WHERE document_id=%s
+                RETURNING to_jsonb(r) - 'document_id' AS reading""", (*values, doc_id)).fetchone()["reading"]
 
     @staticmethod
     def folder_row(db, folder_id, *, lock=None):
@@ -260,7 +303,7 @@ class Library:
                     self.folder_row(db, folder_id, lock="key_share")
                 db.execute("""INSERT INTO documents(id,name,size_bytes,page_count,created_at,updated_at,folder_id)
                     VALUES(%s,%s,%s,%s,%s,%s,%s)""", (doc_id, name, size, count, timestamp, timestamp, folder_id))
-                document = self.public(self.row(db, doc_id))
+                document = self.public(self.row(db, doc_id, include_reading=True))
         except Exception:
             shutil.rmtree(directory, ignore_errors=True)
             raise
@@ -277,13 +320,14 @@ class Library:
                 self.folder_row(db, folder, lock="key_share")
             db.execute("UPDATE documents SET name=%s,folder_id=%s,updated_at=%s WHERE id=%s",
                        (name, folder, now(), doc_id))
-            return self.public(self.row(db, doc_id))
+            return self.public(self.row(db, doc_id, include_reading=True))
 
     def delete(self, doc_id):
         with self.connect() as db:
             if self.row(db, doc_id, lock="update")["status"] == "running":
                 raise LibraryError("文档正在翻译，请等待任务结束后删除。", 409)
             db.execute("UPDATE documents SET deleted=1,folder_id=NULL WHERE id=%s", (doc_id,))
+            db.execute("DELETE FROM paper_analyses WHERE %s=ANY(selection)", (doc_id,))
         self.clean_deleted()
 
     def clean_deleted(self):
@@ -570,6 +614,11 @@ def register_library(app, root=None, dsn=None):
     def translate(doc_id):
         return jsonify(document=library.queue(doc_id, options())), 202
 
+    @web.patch("/api/documents/<doc_id>/reading")
+    def reading(doc_id):
+        request.max_content_length = 4096
+        return jsonify(reading=library.update_reading(doc_id, options()))
+
     @web.get("/api/documents/<doc_id>/files/<kind>")
     def file(doc_id, kind):
         path, name = library.file(doc_id, kind, request.args.get("revision"))
@@ -625,7 +674,9 @@ def register_library(app, root=None, dsn=None):
         return jsonify(frame=frame)
 
     from .web_annotations import register_annotations
+    from .web_paper_analyses import register_paper_analyses
     register_annotations(web, library)
+    register_paper_analyses(web, library)
     app.register_blueprint(web)
     library.start()
     return library

@@ -1,6 +1,7 @@
 import { PdfReader, minZoom, maxZoom } from "./pdf-reader.js";
 import { PdfResources } from "./pdf-resources.js";
 import { createFileManager } from "./file-manager.js";
+import { createReadingStore } from "./reading-store.js";
 
 const byId = id => document.getElementById(id);
 const ns = "http://www.w3.org/2000/svg";
@@ -15,11 +16,11 @@ const modelProtocols = {
   openai_responses: {label: "OpenAI Responses", path: "/responses"},
   anthropic_messages: {label: "Anthropic Messages", path: "/messages"},
 };
-let library, annotations, canManage = false;
+let library, annotations, annotationCenter, annotationTarget, paperAnalysis, readingStore, canManage = false;
 const pdfResources = new PdfResources();
 const reader = { doc: null, mode: "original", layout: "", request: 0, error: "", page: 1, zoom: 1, view: null };
 let annotationNavigation = 0;
-async function navigateToAnnotation(annotation) {
+async function navigateToAnnotation(annotation, focusMark = false) {
   if (!reader.doc || annotation.stale) return;
   const navigation = ++annotationNavigation;
   if (reader.mode !== "dual" && reader.mode !== annotation.kind) {
@@ -34,7 +35,7 @@ async function navigateToAnnotation(annotation) {
       renderReader();
     }
   }
-  reader.view?.goToAnnotation(annotation);
+  reader.view?.goToAnnotation(annotation, focusMark);
 }
 let toastTimer, pollTimer, pendingModelProbe, dialogVersion = 0;
 
@@ -63,8 +64,9 @@ function toast(message) {
   toastTimer = setTimeout(() => { byId("toast").hidden = true; }, 4800);
 }
 
-async function api(path, method = "GET", payload) {
-  const options = { method, headers: { Accept: "application/json" }, cache: "no-store" };
+async function api(path, method = "GET", payload, {signal, keepalive = false, download = false} = {}) {
+  const accept = download ? "text/markdown, application/json" : "application/json";
+  const options = { method, headers: { Accept: accept }, cache: "no-store", signal, keepalive };
   if (payload instanceof FormData) options.body = payload;
   else if (payload !== undefined) {
     options.headers["Content-Type"] = "application/json";
@@ -72,7 +74,16 @@ async function api(path, method = "GET", payload) {
   }
   let response;
   try { response = await fetch(path, options); }
-  catch { throw new Error("连接失败，请确认服务已启动后重试。"); }
+  catch (error) {
+    if (error.name === "AbortError") throw error;
+    throw new Error("连接失败，请确认服务已启动后重试。");
+  }
+  if (download && response.ok) {
+    if (response.headers.get("Content-Type")?.split(";")[0] !== "text/markdown") {
+      throw new Error("未收到 Markdown 文件，请重新登录后再试。");
+    }
+    return response.blob();
+  }
   let result;
   try { result = await response.json(); }
   catch { throw new Error("服务未返回有效数据（HTTP " + response.status + "）。"); }
@@ -102,7 +113,7 @@ function meta(doc) {
 
 function routeId() {
   if (!location.hash.startsWith("#doc/")) return null;
-  try { return decodeURIComponent(location.hash.slice(5)) || null; } catch { return null; }
+  try { return decodeURIComponent(location.hash.slice(5).split("?")[0]) || null; } catch { return null; }
 }
 
 
@@ -139,6 +150,12 @@ function updateZoomControls(zoom) {
   byId("zoom-fit").disabled = !reader.doc;
 }
 
+function trackReading(bookmark) {
+  const {doc, view, mode, zoom} = reader;
+  if (!doc || !view?.pageCount || view.closed) return;
+  readingStore.track(doc, {...(bookmark || view.position()), mode, zoom, layout: byId("dual-layout").value});
+}
+
 function renderReader() {
   const doc = reader.doc;
   if (!doc) return;
@@ -147,6 +164,7 @@ function renderReader() {
   const status = labels[doc.status] || doc.status;
   byId("reader-meta").textContent = [meta(doc), status].filter(Boolean).join(" · ");
   const working = active(doc);
+  byId("read-paper").disabled = !canManage;
   byId("translate").disabled = working;
   byId("translate").querySelector("span").textContent = working ? status : doc.status === "completed" ? "重新翻译" : "翻译全文";
   const banner = byId("reader-status");
@@ -190,7 +208,7 @@ function renderReader() {
   const focus = kind === "dual" && byId("dual-layout").value === "focus";
   const signature = [doc.id, reader.mode, focus, kind === "original" ? "" : doc.mono_revision].join("/");
   if (signature !== reader.layout) {
-    const position = reader.view?.position() || {page: reader.page, fraction: 0};
+    const position = reader.view?.position() || reader.start;
     reader.view?.destroy();
     pdfResources.use(doc);
     reader.layout = signature;
@@ -204,9 +222,10 @@ function renderReader() {
       layoutUrl: focus ? page => docPath(doc.id) + "/reading-layout/" + page +
         "?revision=" + encodeURIComponent(doc.mono_revision) : null,
       zoom: reader.zoom, position, onZoom: updateZoomControls, allowExternalOpen: canManage,
-      onPage: page => {
+      onPage: (page, bookmark) => {
         reader.page = page;
         updatePageControls();
+        if (bookmark) trackReading(bookmark);
       },
     });
     annotations?.setView(reader.view);
@@ -218,13 +237,40 @@ function renderReader() {
 async function loadReader(id) {
   const request = ++reader.request;
   try {
+    if (!reader.doc) await readingStore.settled();
     const {document: doc} = await api(docPath(id));
     if (routeId() !== id || reader.request !== request) return;
     const finished = reader.doc && active(reader.doc) && doc.status === "completed";
+    if (!reader.doc) {
+      const {page, fraction, horizontal, mode, layout, zoom} = readingStore.get(doc);
+      reader.page = Math.min(page, doc.page_count);
+      reader.start = {page: reader.page, fraction, horizontal};
+      reader.mode = mode;
+      reader.zoom = zoom;
+      byId("dual-layout").value = layout;
+      // A link from the annotation center takes precedence over the saved viewport.
+      const note = annotationTarget?.item;
+      const sourcePage = Number(new URLSearchParams(location.hash.split("?")[1]).get("page"));
+      if (note && (note.kind === "original" || (note.kind === "mono" && note.revision === doc.mono_revision))) {
+        reader.page = note.page;
+        reader.start = {page: note.page, fraction: 0, horizontal: 0};
+        if (mode !== "dual") reader.mode = note.kind;
+      } else if (!note && Number.isInteger(sourcePage) && sourcePage >= 1 && sourcePage <= doc.page_count) {
+        // Analysis citations are always PDF page numbers in the original.
+        reader.mode = "original";
+        reader.page = sourcePage;
+        reader.start = {page: sourcePage, fraction: 0, horizontal: 0};
+      }
+    }
     reader.doc = doc;
     byId("library-back").href = library.returnHref(doc);
     reader.error = "";
     renderReader();
+    if (annotationTarget?.item.document_id === id) {
+      const {item, mode} = annotationTarget;
+      annotationTarget = null;
+      annotations.openById(item.id, mode).catch(error => toast(error.message));
+    }
     if (finished) toast("翻译完成，可以查看译文和双语 PDF。");
   } catch (error) {
     if (routeId() !== id || reader.request !== request) return;
@@ -245,6 +291,21 @@ async function loadReader(id) {
 
 function switchRoute() {
   const id = routeId();
+  paperAnalysis?.close();
+  trackReading();
+  readingStore.leave();
+  const inCenter = canManage && location.hash === "#collection/annotations";
+  if (!inCenter) annotationCenter?.leave();
+  if (annotationTarget?.item.document_id !== id) annotationTarget = null;
+  // Exported links carry only identifiers. Resolve the current anchor after login.
+  if (id && canManage) {
+    const noteId = new URLSearchParams(location.hash.split("?")[1]).get("annotation");
+    if (noteId) annotationTarget = {item: {document_id: id, id: noteId}, mode: "locate"};
+  }
+  byId("annotation-center").hidden = !inCenter;
+  byId("drop-area").hidden = inCenter;
+  document.querySelector(".library-buttons").hidden = inCenter || !canManage;
+  document.querySelector(".library-header h1").textContent = inCenter ? "我的标注" : "PDF 文库";
   reader.request++;
   byId("library").hidden = Boolean(id);
   byId("reader").hidden = !id;
@@ -268,14 +329,16 @@ function switchRoute() {
     byId("reader-title").textContent = "正在打开文档…";
     byId("reader-meta").textContent = "";
     byId("reader-status").hidden = true;
+    byId("read-paper").disabled = true;
     byId("translate").disabled = true;
     document.querySelectorAll("[data-mode]").forEach(button => { button.disabled = true; });
     byId("open-file").removeAttribute("href");
     byId("download-file").removeAttribute("href");
     loadReader(id);
   } else {
-    document.title = "pdf-translate · PDF 文库";
+    document.title = inCenter ? "我的标注 · pdf-translate" : "pdf-translate · PDF 文库";
     library.enter();
+    if (inCenter) annotationCenter.enter();
   }
 }
 
@@ -534,6 +597,8 @@ byId("logout").onclick = async event => {
   const button = event.currentTarget;
   button.disabled = true;
   try {
+    readingStore.flush();
+    await readingStore.settled();
     await api("/api/logout", "POST", {});
     try { localStorage.setItem("pdf-translate.logout", String(Date.now())); } catch { /* Storage is optional. */ }
     location.replace("/login");
@@ -547,7 +612,15 @@ window.addEventListener("storage", event => {
   if (event.key === "pdf-translate.login" && event.newValue) location.reload();
 });
 window.addEventListener("pageshow", event => { if (event.persisted) location.reload(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    trackReading();
+    readingStore?.flush();
+  }
+});
 window.addEventListener("pagehide", () => {
+  trackReading();
+  readingStore?.leave();
   reader.view?.destroy();
   pdfResources.clear();
 });
@@ -555,12 +628,27 @@ async function startLibrary() {
   const {role} = await api("/api/session");
   if (role !== "owner" && role !== "guest") throw new Error("未能确认访问身份，请重新载入。");
   canManage = role === "owner";
-  library = createFileManager({api, element, icon, control, input, dialog, formDialog, toast, active, labels, meta, canManage,
+  readingStore = createReadingStore({api, canManage, toast});
+  library = createFileManager({api, element, icon, control, input, dialog, formDialog, toast, active, labels, meta, modeLabels, readingStore, canManage,
     translateUntranslated: doc => translateDoc(doc, true), translateFolder});
   if (canManage) {
-    const {createAnnotations} = await import("./annotations.js");
+    const [{createAnnotations}, {createAnnotationCenter}, {createTagEditor}, {createPaperAnalysis}] = await Promise.all([
+      import("./annotations.js"), import("./annotation-center.js"), import("./annotation-tags.js"),
+      import("./paper-analysis.js"),
+    ]);
+    paperAnalysis = createPaperAnalysis({api, element, icon});
+    byId("compare-papers").onclick = paperAnalysis.compare;
+    byId("read-paper").onclick = () => paperAnalysis.read(reader.doc);
+    const editTags = createTagEditor({api, element, toast, dialog});
     annotations = createAnnotations({
-      api, element, toast, viewer: byId("viewer"), listButton: byId("annotation-list"), navigateTo: navigateToAnnotation,
+      api, element, toast, editTags, viewer: byId("viewer"), listButton: byId("annotation-list"), navigateTo: navigateToAnnotation,
+    });
+    annotationCenter = createAnnotationCenter({
+      api, element, icon, toast, editTags,
+      openAnnotation(item, mode) {
+        annotationTarget = {item, mode};
+        location.hash = "doc/" + encodeURIComponent(item.document_id);
+      },
     });
     byId("settings").onclick = byId("reader-settings").onclick = showSettings;
     byId("translate").onclick = () => translateDoc(reader.doc);

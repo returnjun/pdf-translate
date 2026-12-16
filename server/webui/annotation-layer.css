@@ -16,7 +16,7 @@
   pointer-events: none;
 }
 
-.pdf-annotation-mark:focus-visible {
+.pdf-annotation-mark:focus {
   outline: 2px solid #59430d;
   outline-offset: -2px;
 }

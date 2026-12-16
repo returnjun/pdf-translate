@@ -191,6 +191,7 @@ dialog::backdrop { background: #1a2d235e; }
   .reader-header { gap: 8px; padding-block: 9px; }
   .reader-actions { gap: 4px; }
   .reader-actions .button { padding: 7px; }
+  #read-paper svg { display: none; }
   .reader-identity h1 { font-size: .95rem; }
   .reader-bar { gap: 3px; padding: 5px 6px; }
   .reader-tabs { gap: 1px; }
@@ -205,5 +206,10 @@ dialog::backdrop { background: #1a2d235e; }
   .dual-layout { padding-inline-end: 4px; }
   .dual-layout > span { display: none; }
   .page-tools { gap: 12px; }
+}
+@media (max-width: 510px) {
+  .reader-header:has(.reader-actions:not([hidden])) { flex-wrap: wrap; }
+  .reader-actions { flex-basis: 100%; }
+  .reader-actions .button { flex-grow: 1; min-height: 32px; padding: 5px 6px; }
 }
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }

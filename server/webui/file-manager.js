@@ -1,14 +1,18 @@
+import { readingLabels } from "./reading-store.js";
+
 const byId = id => document.getElementById(id);
 const root = "#library";
 const folderHash = id => id ? "#folder/" + encodeURIComponent(id) : root;
-const filters = {all: "我的文库", active: "翻译中", completed: "已翻译"};
+const filters = {all: "我的文库", recent: "最近阅读", favorites: "我的收藏", annotations: "我的标注",
+  ...readingLabels, active: "翻译中", completed: "已翻译"};
+const readTime = new Intl.DateTimeFormat("zh-CN", {month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"});
 const compareNames = new Intl.Collator("zh-CN", {numeric: true, sensitivity: "base"}).compare;
 const itemPath = item => "/api/" + (item.kind === "folder" ? "folders/" : "documents/") + item.id;
 const itemParent = item => item.kind === "folder" ? item.parent_id : item.folder_id;
 const itemHref = item => item.kind === "folder" ? folderHash(item.id) : "#doc/" + item.id;
 const needsTranslation = doc => !doc.has_mono && (doc.status === "original" || doc.status === "failed");
 
-export function createFileManager({api, element, icon, control, input, dialog, formDialog, toast, active, labels, meta,
+export function createFileManager({api, element, icon, control, input, dialog, formDialog, toast, active, labels, meta, readingStore, modeLabels,
   canManage, translateUntranslated, translateFolder}) {
   const rootName = canManage ? "我的文库" : "论文文库";
   let folders = new Map(), documents = [], counts = new Map();
@@ -68,7 +72,83 @@ export function createFileManager({api, element, icon, control, input, dialog, f
     card.classList.add("selected");
   }
 
-  function makeCard(item, showPath) {
+  function showContinueReading(readings, visible) {
+    const link = byId("continue-reading");
+    let latest, time = 0;
+    if (visible) {
+      for (const doc of documents) {
+        const at = Date.parse(readings.get(doc.id).last_read_at);
+        if (at > time) { time = at; latest = doc; }
+      }
+    }
+    link.hidden = !latest;
+    if (!latest) {
+      link.removeAttribute("href");
+      link.replaceChildren();
+      return;
+    }
+    const reading = readings.get(latest.id);
+    const label = element("strong", "", "继续阅读");
+    label.prepend(icon("book"));
+    link.href = itemHref(latest);
+    link.title = latest.name;
+    link.replaceChildren(label, element("span", "resume-name", latest.name),
+      element("span", "resume-position", "第 " + reading.page + " / " + latest.page_count + " 页 · " + modeLabels[reading.mode]),
+      icon("arrow"));
+  }
+
+  async function updateReading(item, change, field) {
+    field.disabled = true;
+    try {
+      await readingStore.update(item, change);
+      if (field.isConnected && field.closest("#modal")) byId("modal").close();
+      snapshot = "";
+      await load();
+    } catch (failure) {
+      if (field.isConnected && field.closest("#modal[open]")) {
+        field.value = readingStore.get(item).status;
+        byId("reading-error").textContent = failure.message;
+      } else toast(failure.message);
+    } finally {
+      field.disabled = false;
+    }
+  }
+
+  function addReadingInfo(card, item, reading) {
+    const status = canManage ? readingLabels[reading.status] : "";
+    const position = reading.last_read_at ? "第 " + reading.page + " 页" : "";
+    if (status || position) {
+      const line = element("div", "file-reading", [status, position].filter(Boolean).join(" · "));
+      if (canManage) line.dataset.status = reading.status;
+      card.append(line);
+    }
+    if (filter === "recent") {
+      const meter = element("div", "reading-position");
+      const bar = element("progress");
+      bar.max = item.page_count;
+      bar.value = reading.page;
+      bar.setAttribute("aria-label", item.name + " 的页码位置");
+      meter.title = "上次读到第 " + reading.page + " 页，共 " + item.page_count + " 页";
+      meter.append(bar, element("span", "", Math.round(bar.position * 100) + "%"));
+      card.append(meter);
+      const at = new Date(reading.last_read_at);
+      const detail = element("time", "reading-detail", modeLabels[reading.mode] + " · " + readTime.format(at));
+      detail.dateTime = reading.last_read_at;
+      detail.title = at.toLocaleString("zh-CN");
+      card.append(detail);
+    }
+    if (!canManage) return;
+    const star = element("button", "file-favorite");
+    star.type = "button";
+    star.title = (reading.favorite ? "取消收藏" : "收藏") + "《" + item.name + "》";
+    star.setAttribute("aria-label", star.title);
+    star.setAttribute("aria-pressed", String(reading.favorite));
+    star.append(icon("star"));
+    star.onclick = () => updateReading(item, {favorite: !reading.favorite}, star);
+    card.append(star);
+  }
+
+  function makeCard(item, showPath, reading) {
     const isFolder = item.kind === "folder";
     const card = element("div", "file-card");
     card.setAttribute("role", "listitem");
@@ -99,6 +179,7 @@ export function createFileManager({api, element, icon, control, input, dialog, f
       row.append(bar, percent);
       card.append(row);
     }
+    if (!isFolder) addReadingInfo(card, item, reading);
     if (showPath) {
       const location = element("a", "item-path", pathName(itemParent(item)));
       location.href = folderHash(itemParent(item));
@@ -140,23 +221,39 @@ export function createFileManager({api, element, icon, control, input, dialog, f
     return card;
   }
 
+  function matchesCollection(item, reading) {
+    if (filter === "all") return true;
+    if (item.kind === "folder") return false;
+    if (filter === "recent") return Boolean(reading.last_read_at);
+    if (filter === "favorites") return reading.favorite;
+    if (filter === "active") return active(item);
+    if (filter === "completed") return item.status === "completed";
+    return reading.status === filter;
+  }
+
   function render() {
-    if (dragged) return;
+    if (dragged || filter === "annotations") return;
     const query = byId("search").value.trim().toLocaleLowerCase();
     const globalStatus = filter !== "all";
+    const readings = new Map(documents.map(doc => [doc.id, readingStore.get(doc)]));
+    showContinueReading(readings, !globalStatus && !folderId && !query && !error);
     const items = [...folders.values(), ...documents].filter(item => {
       const parent = itemParent(item);
-      if (globalStatus && (item.kind === "folder" || (filter === "active" ? !active(item) : item.status !== "completed"))) return false;
+      if (!matchesCollection(item, readings.get(item.id))) return false;
       if (query) {
         if (!item.name.toLocaleLowerCase().includes(query)) return false;
         return !folderId || ancestors(parent).some(folder => folder.id === folderId);
       }
       return globalStatus || parent === folderId;
     });
-    const recent = byId("sort").value === "recent";
+    byId("sort").closest(".sort").hidden = filter === "recent";
+    const byUpdate = byId("sort").value === "recent";
     items.sort((a, b) => {
       if (a.kind !== b.kind) return a.kind === "folder" ? -1 : 1;
-      if (recent) {
+      if (filter === "recent") {
+        return Date.parse(readings.get(b.id).last_read_at) - Date.parse(readings.get(a.id).last_read_at) || compareNames(a.name, b.name);
+      }
+      if (byUpdate) {
         const timeDiff = (Date.parse(b.updated_at || b.created_at) || 0) - (Date.parse(a.updated_at || a.created_at) || 0);
         if (timeDiff) return timeDiff;
       }
@@ -165,9 +262,9 @@ export function createFileManager({api, element, icon, control, input, dialog, f
     const grid = byId("file-grid");
     const focused = document.activeElement;
     const focusId = focused?.closest(".file-card")?.dataset.id;
-    const focusAction = focused?.classList.contains("file-actions");
-    grid.replaceChildren(...items.map(item => makeCard(item, Boolean(query) || globalStatus)));
-    if (focusId) grid.querySelector('[data-id="' + CSS.escape(focusId) + '"] ' + (focusAction ? ".file-actions" : ".file-name"))?.focus({preventScroll: true});
+    const focusTarget = [".file-actions", ".file-favorite"].find(selector => focused?.matches(selector)) || ".file-name";
+    grid.replaceChildren(...items.map(item => makeCard(item, Boolean(query) || globalStatus, readings.get(item.id))));
+    if (focusId) grid.querySelector('[data-id="' + CSS.escape(focusId) + '"] ' + focusTarget)?.focus({preventScroll: true});
     breadcrumbs();
     const folderCount = items.filter(item => item.kind === "folder").length;
     byId("count").textContent = loaded ? folderCount + " 个文件夹 · " + (items.length - folderCount) + " 份文档" : "正在读取…";
@@ -176,7 +273,9 @@ export function createFileManager({api, element, icon, control, input, dialog, f
     let title = "正在载入文库…", detail = "";
     if (error) { title = "文库载入失败"; detail = error; }
     else if (query) { title = "未找到匹配项目"; detail = "试试其他文件名或文件夹名。"; }
-    else if (globalStatus) { title = filter === "active" ? "暂无翻译中的文档" : "暂无已翻译的文档"; }
+    else if (loaded && filter === "recent") { title = "暂无阅读记录"; detail = canManage ? "打开文档后可在这里继续阅读。" : "仅显示本浏览器的访客阅读记录。"; }
+    else if (loaded && filter === "favorites") { title = "暂无收藏"; detail = "点击文档左上角的星标即可收藏。"; }
+    else if (loaded && globalStatus) { title = "暂无" + filters[filter] + "的文档"; }
     else if (loaded) { title = folderId ? "这个文件夹是空的" : "文库里还没有文件"; detail = canManage ? "拖入 PDF 或新建文件夹。" : ""; }
     byId("state-title").textContent = title;
     byId("state-detail").textContent = detail;
@@ -188,17 +287,14 @@ export function createFileManager({api, element, icon, control, input, dialog, f
       batch.disabled = Boolean(error) || pending === 0;
       batch.title = pending ? "翻译当前文件夹中 " + pending + " 份待翻译 PDF" : "当前文件夹没有待翻译的 PDF";
     }
-    document.querySelectorAll("[data-filter]").forEach(button => {
-      const current = button.dataset.filter === filter;
-      button.classList.toggle("current", current);
-      if (current) button.setAttribute("aria-current", "page");
-      else button.removeAttribute("aria-current");
-    });
   }
 
   async function load() {
+    if (filter === "annotations") return;
     const serial = ++request;
     try {
+      await readingStore.settled();
+      if (serial !== request) return;
       const [dirs, docs] = await Promise.all([api("/api/folders"), api("/api/documents")]);
       if (serial !== request) return;
       const json = JSON.stringify([dirs.folders, docs.documents]);
@@ -233,7 +329,19 @@ export function createFileManager({api, element, icon, control, input, dialog, f
     }
     currentHash = hash;
     folderId = /^#folder\/([a-zA-Z0-9-]+)$/.exec(hash)?.[1] || null;
-    filter = /^#collection\/(active|completed)$/.exec(hash)?.[1] || "all";
+    const collection = /^#collection\/([a-z]+)$/.exec(hash)?.[1];
+    const activeButton = collection && document.querySelector('[data-filter="' + collection + '"]:not([hidden])');
+    filter = activeButton ? collection : "all";
+    document.querySelectorAll("[data-filter]").forEach(button => {
+      const current = button.dataset.filter === filter;
+      button.classList.toggle("current", current);
+      if (current) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
+    });
+    if (filter === "annotations") {
+      request++;
+      return;
+    }
     // A stale bookmarked directory is checked against the next response as well.
     if (folderId && !folders.has(folderId)) snapshot = "";
     render();
@@ -321,6 +429,15 @@ export function createFileManager({api, element, icon, control, input, dialog, f
       const details = [meta(item), labels[item.status]];
       if (Number.isFinite(updated)) details.push("更新于 " + new Intl.DateTimeFormat("zh-CN").format(updated));
       body.append(element("p", "item-details", details.filter(Boolean).join(" · ")));
+      const status = element("select");
+      status.id = "reading-status";
+      for (const [value, label] of Object.entries(readingLabels)) status.add(new Option(label, value));
+      status.value = readingStore.get(item).status;
+      status.onchange = () => updateReading(item, {status: status.value}, status);
+      const error = element("p", "dialog-error");
+      error.id = "reading-error";
+      error.setAttribute("role", "alert");
+      body.append(control("阅读状态", status), error);
     }
     const choices = [
       [folder ? "打开文件夹" : "打开文档", () => { byId("modal").close(); location.hash = itemHref(item); }],
@@ -409,6 +526,9 @@ export function createFileManager({api, element, icon, control, input, dialog, f
     });
     const area = byId("drop-area");
     if (!canManage) {
+      window.addEventListener("storage", event => {
+        if (!byId("library").hidden && (!event.key || event.key.startsWith("pdf-translate.guest.reading."))) render();
+      });
       area.ondragover = area.ondrop = event => {
         if (!event.dataTransfer.types.includes("Files")) return;
         event.preventDefault();

@@ -40,6 +40,27 @@ def initialize(db):
         );
         CREATE INDEX IF NOT EXISTS document_queue ON documents(deleted,status,updated_at);
         CREATE INDEX IF NOT EXISTS document_folder ON documents(folder_id,deleted);
+        -- A comparison has one identity regardless of selection order. Preserve
+        -- the report's original column order so its A/B references stay valid.
+        CREATE TABLE IF NOT EXISTS paper_analyses (
+            selection text[] PRIMARY KEY CHECK (cardinality(selection) BETWEEN 1 AND 4),
+            document_ids text[] NOT NULL,
+            model text NOT NULL, updated_at text NOT NULL, report jsonb,
+            run_id uuid, expires_at timestamptz, message text NOT NULL DEFAULT '',
+            CHECK ((run_id IS NULL) = (expires_at IS NULL))
+        );
+        CREATE TABLE IF NOT EXISTS document_reading (
+            document_id text PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+            favorite boolean NOT NULL DEFAULT false,
+            status text NOT NULL DEFAULT 'unread' CHECK (status IN ('unread','reading','read')),
+            page integer NOT NULL DEFAULT 1 CHECK (page > 0),
+            fraction double precision NOT NULL DEFAULT 0 CHECK (fraction BETWEEN 0 AND 1),
+            horizontal double precision NOT NULL DEFAULT 0 CHECK (horizontal BETWEEN 0 AND 1),
+            zoom double precision NOT NULL DEFAULT 1 CHECK (zoom BETWEEN 0.25 AND 8),
+            mode text NOT NULL DEFAULT 'original' CHECK (mode IN ('original','mono','dual')),
+            layout text NOT NULL DEFAULT 'focus' CHECK (layout IN ('focus','full')),
+            last_read_at timestamptz
+        );
         CREATE TABLE IF NOT EXISTS annotations (
             id text PRIMARY KEY, document_id text NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
             kind text NOT NULL, revision text NOT NULL, page integer NOT NULL,
@@ -50,7 +71,8 @@ def initialize(db):
         );
         ALTER TABLE annotations
             ADD COLUMN IF NOT EXISTS personal_note text NOT NULL DEFAULT '',
-            ADD COLUMN IF NOT EXISTS note_version bigint NOT NULL DEFAULT 0;
+            ADD COLUMN IF NOT EXISTS note_version bigint NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS tags text[] NOT NULL DEFAULT '{}';
         CREATE INDEX IF NOT EXISTS annotation_document ON annotations(document_id,saved,page);
         CREATE INDEX IF NOT EXISTS annotation_expiry ON annotations(expires_at) WHERE saved=0;
         CREATE TABLE IF NOT EXISTS annotation_turns (

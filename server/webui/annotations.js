@@ -9,7 +9,7 @@ function fitCardSize(preferred, initial, available, minimum, spaceToDrag) {
   return Math.min(preferred || initial, available, Math.max(minimum, available - spaceToDrag));
 }
 
-export function createAnnotations({api, element, toast, viewer, listButton, navigateTo}) {
+export function createAnnotations({api, element, toast, viewer, listButton, navigateTo, editTags}) {
   function button(label, style, action) {
     const node = element("button", "button small " + style, label);
     node.type = "button";
@@ -40,12 +40,13 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
   selectionMenu.addEventListener("pointerdown", event => event.preventDefault());
   const card = panel("annotation-card", "划词标注");
   const index = panel("annotation-index", "本文标注");
+  const modal = document.getElementById("modal");
   document.body.append(selectionMenu, card, index);
   listButton.setAttribute("aria-controls", index.id);
   listButton.setAttribute("aria-expanded", "false");
   listButton.disabled = true;
 
-  let doc, view, selection, thread, saved = [];
+  let doc, view, selection, thread, documentRefresh, saved = [];
   let refreshVersion = 0, frame = 0, loadError = "", loading = false;
   const sending = new Map();
   const base = () => "/api/documents/" + encodeURIComponent(doc.id) + "/annotations";
@@ -206,6 +207,12 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
     schedulePosition();
   }
 
+  function renderTags(node, tags = []) {
+    node.hidden = !tags.length;
+    node.title = tags.join("、");
+    node.replaceChildren(...tags.map(tag => element("span", "", tag)));
+  }
+
   function renderList() {
     if (index.hidden) return;
     const header = element("header", "annotation-head");
@@ -225,6 +232,11 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
         row.dataset.annotationId = item.id;
         row.append(element("small", "", locationText(item)), element("span", "", item.quote));
         if (item.personal_note) row.append(element("span", "annotation-list-note", item.personal_note));
+        if (item.tags?.length) {
+          const tags = element("span", "annotation-tags");
+          renderTags(tags, item.tags);
+          row.append(tags);
+        }
         content.append(row);
       }
     }
@@ -342,7 +354,24 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
       tab.disabled = !active.loaded || Boolean(active.busy || active.onLeave || active.confirmDelete);
       group.append(tab);
     }
+    const tags = element("span", "annotation-tags");
+    renderTags(tags, active.note.tags);
+    group.append(tags);
     return group;
+  }
+
+  function manageTags(active) {
+    const edit = button("管理标签", "quiet edit-tags", () => editTags(active.note, annotation => {
+      if (doc?.id !== annotation.document_id) return;
+      if (thread === active && !active.discarded) {
+        // Only tags changed here. Keep the draft, its version and both editors' caret positions intact.
+        active.note.tags = annotation.tags;
+        renderTags(card.querySelector(".annotation-tags"), annotation.tags);
+      }
+      refresh();
+    }));
+    edit.disabled = Boolean(active.busy || active.onLeave || active.confirmDelete);
+    return edit;
   }
 
   function deleteButton(active) {
@@ -443,7 +472,9 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
     heading.append(element("small", "annotation-location", locationText(note)), element("h2", "", "划词标注"));
     const close = button("关闭", "quiet", dismiss);
     close.setAttribute("aria-label", active.mode === "chat" ? "关闭问答" : "关闭标注");
-    header.append(heading, close);
+    header.append(heading);
+    if (note.saved && active.loaded && !active.missing) header.append(manageTags(active));
+    header.append(close);
     const quote = element("blockquote", "annotation-quote", note.quote);
     active.editor = null;
     active.history = active.mode === "chat" ? chatHistory(active) : null;
@@ -757,7 +788,8 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
   let annotationClicked = false;
   function internalClick(event) {
     const path = event.composedPath();
-    return [card, selectionMenu, index, listButton].some(item => path.includes(item));
+    // Cancel and close buttons may close the dialog before the click bubbles.
+    return [card, selectionMenu, index, listButton, modal].some(item => path.includes(item));
   }
   document.addEventListener("click", event => {
     annotationClicked = false;
@@ -788,6 +820,24 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
   });
 
   return {
+    async openById(id, mode) {
+      // Resolve against the current PDF revision, even when the center's
+      // listing predates a retranslation or a deletion in another window.
+      if (!doc || !id) return;
+      const version = refreshVersion;
+      await documentRefresh;
+      if (version !== refreshVersion || thread || !index.hidden) return;
+      const item = saved.find(note => note.id === id);
+      if (loadError || !item) {
+        toast(loadError || "找不到这条标注，可能已被删除。");
+        return;
+      }
+      if (mode === "locate") {
+        if (!item.stale) return navigateTo(item, true);
+        mode = undefined;
+      }
+      openThread(item, null, true, mode === "personal" && !item.personal_note ? "chat" : mode);
+    },
     setDocument(next) {
       const switched = next?.id !== doc?.id;
       const revised = next?.mono_revision !== doc?.mono_revision;
@@ -810,7 +860,7 @@ export function createAnnotations({api, element, toast, viewer, listButton, navi
           thread.note.stale = true;
           renderThread();
         }
-        refresh();
+        documentRefresh = refresh();
       }
     },
     setView(next) {
